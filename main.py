@@ -85,7 +85,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v9"
+APP_VERSION = "v10"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -260,6 +260,7 @@ class MahjongAssistApp:
         self.model_path: Optional[Path] = resolve_model_path(BASE_DIR, DEFAULT_MODEL_NAME)
 
         self._is_reading = False
+        self._reset_pending = False  # 読み取り中にリセットが押されたら、終わったあとに読み直す
         self._auto_job_id: Optional[str] = None
         self._last_frame_bgr: Optional[np.ndarray] = None
         self._last_overlay_rect: Optional[tuple[int, int, int, int]] = None
@@ -631,6 +632,13 @@ class MahjongAssistApp:
         self._render_slots()
         self._update_status_line()
         self.detail_text.set("")
+
+        if rescan and self._is_reading:
+            # 読み取り中に押されたときは、今の読み取りの結果を捨てて、終わりしだい読み直す
+            self._reset_pending = True
+            self._set_headline("リセットして読み直しています…", fg="#1a5fb4")
+            self.summary_text.set("位置やキャッシュを初期化して画面全体から読み直します。")
+            return
 
         if rescan and not self._is_reading and self._check_ready_for_scan(show_dialog=False):
             self._set_headline("リセットして読み直しています…", fg="#1a5fb4")
@@ -1210,6 +1218,11 @@ class MahjongAssistApp:
 
         self._is_reading = False
         self.scan_btn.config(state="normal")
+        if self._reset_pending:
+            # リセット前に始まった読み取りの結果は使わない
+            self._reset_pending = False
+            self._reset_and_rescan(rescan=True)
+            return
         if "error" in result_box:
             self._set_headline("画面の読み取りに失敗しました", fg="#c01c28")
             self.summary_text.set(str(result_box["error"]))

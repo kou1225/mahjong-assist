@@ -184,6 +184,12 @@ def check_v6():
     a = calculate_best_discard("1m 2m 3m 4p 5p 6p 7s 8s 5z 5z 9m".split(), target_yaku="chiitoi")
     check("狙う役: 鳴いた手で門前の役を選んだら、おまかせで計算する",
           a.best_candidate is not None and "おまかせ" in a.strategy_note, a.strategy_note)
+    split = ai._is_plausible_meld_split
+    w = 60.0
+    check("AI: 相手の番の手牌10枚＋鳴いた牌3枚は、すき間が牌2枚分より狭くても分ける",
+          split(10, 3, w * 1.5, w) and split(7, 6, w * 1.5, w))
+    check("AI: 読み落としで空いた「4枚＋5枚」は鳴いた牌とみなさない",
+          not split(4, 5, w * 2.0, w) and not split(10, 2, w * 2.0, w))
     k = analyze_ankan("1m 1m 1m 1m 2p 3p 4p 5s 6s 7s 9s 9s 3z 4z".split())
     check("カン: 4枚そろって形が崩れないならカンをすすめる",
           len(k) == 1 and k[0].tile_index_34 == 0 and k[0].is_recommended, k)

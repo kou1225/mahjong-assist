@@ -309,20 +309,13 @@ def _is_plausible_meld_split(
         return False
     if left_len >= 13:
         return True
-    if gap <= ref_w * 1.85 and (left_len + right_len) <= 13:
-        return False
-    if left_len <= 8 and (left_len + right_len) < 13:
-        return False
-    if left_len <= 2:
-        return right_len >= 8
-    if left_len <= 5:
-        return right_len >= 7
-    if left_len <= 8:
-        return right_len >= 4
-    if left_len <= 11:
-        return right_len >= 2
-    return right_len >= 3 and gap > ref_w * 1.85
-
+    # 鳴いた牌は1組3〜4枚。左の手牌の枚数から鳴いた組の数を出し、右の枚数がそれに合うときだけ外す
+    # （例：相手の番で手牌10枚＋鳴いた牌3枚、自分の番で手牌11枚＋鳴いた牌3枚）
+    for full in (13, 14):
+        melds, rest = divmod(full - left_len, 3)
+        if rest == 0 and melds >= 1 and 3 * melds <= right_len <= 4 * melds:
+            return True
+    return False
 
 def _pick_hand_row_ai(
     tiles: list[DetectedTile],
