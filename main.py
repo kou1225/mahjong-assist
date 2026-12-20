@@ -14,6 +14,7 @@ import numpy as np
 from modules.ai_recognizer import (
     DEFAULT_MODEL_NAME,
     clear_ai_band_hint,
+    clear_ai_caches,
     recognize_hand_ai,
     recognize_hand_hybrid,
     resolve_model_path,
@@ -57,7 +58,7 @@ from modules.region_selector_ui import (
     save_scan_region,
 )
 from modules.screen_capture import CapturedScreen, capture_primary_screen
-from modules.tile_recognizer import HandReading, recognize_hand
+from modules.tile_recognizer import HandReading, clear_template_caches, recognize_hand
 from modules.tile_register_ui import TileRegisterWindow
 from tiles import ALL_TILES, TILE_BY_LABEL, code_to_label, index_34_to_label
 
@@ -84,7 +85,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v8"
+APP_VERSION = "v9"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -458,7 +459,7 @@ class MahjongAssistApp:
 
         # 操作ボタン行
         btn_row = tk.Frame(self._content, pady=2)
-        btn_row.pack(fill="x", pady=(0, 6))
+        btn_row.pack(fill="x", pady=(0, 0))
 
         self.scan_btn = tk.Button(
             btn_row,
@@ -477,8 +478,21 @@ class MahjongAssistApp:
             pady=5,
         ).pack(side="left", padx=(0, 6), pady=2)
 
-        tk.Button(
+        self.reset_btn = tk.Button(
             btn_row,
+            text="リセット（再起動）",
+            command=self._reset_and_rescan,
+            padx=8,
+            pady=5,
+        )
+        self.reset_btn.pack(side="left", padx=(0, 6), pady=2)
+
+        # 小さい画面でも右端のボタンが切れないよう、設定のボタンは2行目に並べる
+        btn_row2 = tk.Frame(self._content, pady=0)
+        btn_row2.pack(fill="x", pady=(0, 6))
+
+        tk.Button(
+            btn_row2,
             text="読み取り範囲を設定",
             command=self._open_region_window,
             padx=8,
@@ -486,7 +500,7 @@ class MahjongAssistApp:
         ).pack(side="left", padx=(0, 6), pady=2)
 
         tk.Button(
-            btn_row,
+            btn_row2,
             text="牌の画像を登録する",
             command=self._open_register_window,
             padx=8,
@@ -597,6 +611,35 @@ class MahjongAssistApp:
         self.overlay.hide()
         self.call_overlay.hide()
         self.call_banner.hide()
+
+    def _reset_and_rescan(self, rescan: bool = True) -> None:
+        """位置やキャッシュを初期化して、最初から画面を読み直す。"""
+        self._cancel_auto_scan()
+        self._hide_overlay()
+        clear_ai_caches()
+        clear_template_caches()
+        self._last_frame_bgr = None
+        self._last_call_analysis = None
+        self._last_call_codes = []
+        self._last_call_rects = []
+        self._last_call_buttons = CallButtonsDetected()
+        self._last_discard_analysis = None
+        self._last_discard_codes = []
+        self._last_discard_rects = []
+        self.slots = []
+        self._reading_notes = []
+        self._render_slots()
+        self._update_status_line()
+        self.detail_text.set("")
+
+        if rescan and not self._is_reading and self._check_ready_for_scan(show_dialog=False):
+            self._set_headline("リセットして読み直しています…", fg="#1a5fb4")
+            self.summary_text.set("位置やキャッシュを初期化して画面全体から読み直します。")
+            self._start_scan_and_calculate()
+        else:
+            self._on_mode_changed(silent_if_has_result=False)
+            if self.auto_scan_var.get():
+                self._schedule_auto_scan(delay_ms=300)
 
     def _current_target_yaku(self) -> str:
         return self._target_yaku_by_label.get(self.target_yaku_var.get(), TARGET_YAKU_AUTO)
@@ -1444,8 +1487,10 @@ class MahjongAssistApp:
     def _format_call_line(opt: CallOption) -> str:
         target = index_34_to_label(opt.target_index_34)
         discard = index_34_to_label(opt.discard_index_34)
-        after_txt = "テンパイ" if opt.shanten_after == 0 else f"{opt.shanten_after}向聴"
-        return f"  ・{target} → {discard}切りで{after_txt}（{opt.reason}）"
+        after_txt = "テンパイ！" if opt.shanten_after == 0 else f"あと{opt.shanten_after}枚でテンパイ"
+        if opt.call_type == "pon":
+            return f"  ・相手が【{target}】を出したらポン → そのあと {discard} を切る（{after_txt}）"
+        return f"  ・左の人が【{target}】を出したらチー → そのあと {discard} を切る（{after_txt}）"
 
     @staticmethod
     def _pick_call_highlight_rects(
@@ -1594,10 +1639,14 @@ class MahjongAssistApp:
             first_opt = pon_ok[0] if pon_ok else chi_ok[0]
             first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
             first_discard = index_34_to_label(first_opt.discard_index_34).split("（")[0]
-            first_after = "テンパイ" if first_opt.shanten_after == 0 else f"{first_opt.shanten_after}向聴"
+            first_after = "テンパイ！" if first_opt.shanten_after == 0 else f"あと{first_opt.shanten_after}枚でテンパイ"
+            if first_opt.call_type == "pon":
+                sub = f"相手が【{first_target}】を出したらポン → {first_discard}を切る（{first_after}）"
+            else:
+                sub = f"左の人が【{first_target}】を出したらチー → {first_discard}を切る（{first_after}）"
             self.call_banner.show_message(
                 title=title,
-                subtitle=f"{first_target} → {first_discard}切りで{first_after}（{first_opt.reason}）",
+                subtitle=sub,
                 accent_color=accent,
                 anchor_x=anchor_x,
                 anchor_y=anchor_y,
@@ -1657,10 +1706,14 @@ class MahjongAssistApp:
         first_opt = pon[0] if pon else chi[0]
         first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
         first_discard = index_34_to_label(first_opt.discard_index_34).split("（")[0]
-        first_after = "テンパイ" if first_opt.shanten_after == 0 else f"{first_opt.shanten_after}向聴"
+        first_after = "テンパイ！" if first_opt.shanten_after == 0 else f"あと{first_opt.shanten_after}枚でテンパイ"
+        if first_opt.call_type == "pon":
+            sub = f"相手が【{first_target}】を出したらポン → {first_discard}を切る（{first_after}）"
+        else:
+            sub = f"左の人が【{first_target}】を出したらチー → {first_discard}を切る（{first_after}）"
         self.call_banner.show_message(
             title=title,
-            subtitle=f"{first_target} → {first_discard}切りで{first_after}（{first_opt.reason}）",
+            subtitle=sub,
             accent_color=accent,
             anchor_x=anchor_x,
             anchor_y=anchor_y,
@@ -1760,6 +1813,12 @@ class MahjongAssistApp:
             headline_segments = None
 
         summary_lines = [f"今の状態：{_format_shanten(analysis.current_shanten)}（相手の番の目安）"]
+        if pon and chi:
+            summary_lines.append("枠の見かた：青枠＝ポンに使う自分の牌 ／ 緑枠＝チーに使う自分の牌")
+        elif pon:
+            summary_lines.append("枠の見かた：青枠＝ポンに使う自分の牌")
+        else:
+            summary_lines.append("枠の見かた：緑枠＝チーに使う自分の牌")
         if pon:
             summary_lines.append("【ポンしてよい牌】")
             summary_lines.extend(self._format_call_line(o) for o in pon[:2])

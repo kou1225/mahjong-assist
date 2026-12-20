@@ -56,6 +56,16 @@ def _get_match_pool() -> ThreadPoolExecutor:
         return _match_pool
 
 
+def clear_template_caches() -> None:
+    """登録画像・倍率・手牌位置のキャッシュを初期化する。"""
+    global _last_good_scale
+    with _cache_lock:
+        _template_cache.clear()
+        _scaled_cache.clear()
+        _last_hand_band.clear()
+        _last_good_scale = 1.0
+
+
 def _compute_dir_signature(templates_dir: Path) -> _DirSignature:
     entries: list[tuple[str, int, int]] = []
     for path in templates_dir.glob("*.png"):

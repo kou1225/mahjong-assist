@@ -24,6 +24,7 @@ from modules.tile_recognizer import (
     _offset,
     absorb_lifted_tiles,
     load_templates,
+    recognize_hand,
 )
 
 DEFAULT_MODEL_NAME = "mahjong-yolon-best.onnx"
@@ -61,6 +62,13 @@ def clear_ai_band_hint() -> None:
     global _last_hand_band
     with _last_hand_band_lock:
         _last_hand_band = None
+
+
+def clear_ai_caches() -> None:
+    """手牌の位置ヒントとハイブリッド用テンプレートキャッシュを初期化する（モデルは保持）。"""
+    clear_ai_band_hint()
+    with _hybrid_tpl_cache_lock:
+        _hybrid_tpl_cache.clear()
 
 # メタデータからクラス名が読めないときの保険（models/nano/mahjong-yolon-best.onnx と同じ順）
 FALLBACK_CLASS_NAMES: list[str] = [
@@ -286,6 +294,36 @@ def _group_rows_ai(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
     return rows
 
 
+def _is_plausible_meld_split(
+    left_len: int,
+    right_len: int,
+    gap: float,
+    ref_w: float,
+) -> bool:
+    """右側の塊が本物の「鳴いた牌」かどうかを枚数とすき間から慎重に判定する。
+
+    YOLOの検出枠は牌本体より少し細いことがあり、途中の1〜2枚を読み落としただけで
+    すき間が 1.35倍 を超えて手牌を真っ二つ（例: 4枚＋5枚）に切り落としてしまう事故を防ぐ。
+    """
+    if gap <= ref_w * 1.35:
+        return False
+    if left_len >= 13:
+        return True
+    if gap <= ref_w * 1.85 and (left_len + right_len) <= 13:
+        return False
+    if left_len <= 8 and (left_len + right_len) < 13:
+        return False
+    if left_len <= 2:
+        return right_len >= 8
+    if left_len <= 5:
+        return right_len >= 7
+    if left_len <= 8:
+        return right_len >= 4
+    if left_len <= 11:
+        return right_len >= 2
+    return right_len >= 3 and gap > ref_w * 1.85
+
+
 def _pick_hand_row_ai(
     tiles: list[DetectedTile],
     prefer_bottom: bool,
@@ -294,7 +332,7 @@ def _pick_hand_row_ai(
 
     1. 横幅が中央値の0.65倍未満の極端に細い誤検出を除外する
     2. 横の中心距離が牌幅の0.72倍未満の2枠は同じ1枚の2重検出とみなし、一致度が高い方を残す
-    3. 牌幅の1.35倍より大きく右側に離れた塊（鳴いた牌）を外す
+    3. 枚数とすき間の両方が妥当なときだけ、右側に大きく離れた塊（鳴いた牌）を外す
     """
     if not tiles:
         return [], 0, 0
@@ -338,7 +376,7 @@ def _pick_hand_row_ai(
         prev = deduped[idx - 1]
         curr = deduped[idx]
         gap = curr.x - (prev.x + prev.width)
-        if gap > max(prev.width, median_w) * 1.35:
+        if _is_plausible_meld_split(len(hand), len(deduped) - idx, gap, max(prev.width, median_w)):
             side_tiles = len(deduped) - idx
             break
         hand.append(curr)
@@ -472,7 +510,8 @@ def recognize_hand_ai(
                 prefer_bottom=True,
             )
             if (
-                4 <= len(hint_res.tiles) <= 14
+                10 <= len(hint_res.tiles) <= 14
+                and hint_res.side_tiles == 0
                 and len(hint_res.tiles) in _VALID_HAND_COUNTS
                 and not _has_internal_gap(hint_res.tiles)
             ):
@@ -544,8 +583,22 @@ def recognize_hand_ai(
                     )
                 ):
                     best = zoomed
-            with _last_hand_band_lock:
-                _last_hand_band = (img_w, img_h, (zx1, zy1, zx2 - zx1, zy2 - zy1))
+            if len(best.tiles) >= 10 and best.side_tiles == 0 and not _has_internal_gap(best.tiles):
+                b_lx = [t.x - base_x for t in best.tiles]
+                b_rx = [t.x - base_x + t.width for t in best.tiles]
+                b_ly = [t.y - base_y for t in best.tiles]
+                b_ry = [t.y - base_y + t.height for t in best.tiles]
+                b_mw = float(np.median([t.width for t in best.tiles]))
+                b_mh = float(np.median([t.height for t in best.tiles]))
+                if b_mw > 0 and b_mh > 0:
+                    cx = (min(b_lx) + max(b_rx)) / 2.0
+                    half_w = max((max(b_rx) - min(b_lx)) / 2.0 + b_mw * 3.0, b_mw * 8.5)
+                    bx1 = max(0, int(round(cx - half_w)))
+                    bx2 = min(img_w, int(round(cx + half_w)))
+                    by1 = max(0, int(min(b_ly) - b_mh * 1.5))
+                    by2 = min(img_h, int(max(b_ry) + b_mh * 1.5))
+                    with _last_hand_band_lock:
+                        _last_hand_band = (img_w, img_h, (bx1, by1, bx2 - bx1, by2 - by1))
 
     return best
 
@@ -781,8 +834,8 @@ def _recover_missing_tiles_hybrid(
     strip_y2 = int(round(row_bot + py_bot))
     gap_threshold = min(template_threshold, HYBRID_GAP_MIN_THRESHOLD)
 
-    # Pass A: 手牌の途中にできたすき間（最大2枚まで補完）
-    for _ in range(2):
+    # Pass A: 手牌の途中にできたすき間（最大6枚まで補完）
+    for _ in range(6):
         if len(result) >= 14:
             break
         recovered_any = False
@@ -1045,6 +1098,40 @@ def recognize_hand_hybrid(
         template_threshold=template_threshold,
         side_tiles=ai_reading.side_tiles,
     )
+
+    # 大きく取りこぼしたときだけ、手牌の横帯に絞って登録画像テンプレートで読み直す
+    needs_strip_fallback = (
+        len(base_dicts[0]) >= 10
+        and len(refined_tiles) >= 2
+        and (
+            len(refined_tiles) not in _VALID_HAND_COUNTS
+            or _has_internal_gap(refined_tiles)
+            or (len(refined_tiles) <= 8 and ai_reading.side_tiles < 4)
+        )
+    )
+    if needs_strip_fallback:
+        row_mh = float(np.median([t.height for t in refined_tiles]))
+        row_top = min(t.y - base_y for t in refined_tiles)
+        row_bot = max((t.y - base_y) + t.height for t in refined_tiles)
+        if row_mh > 0:
+            if search_region is not None:
+                sx1 = max(0, int(search_region[0]))
+                sx2 = min(img_w, int(search_region[0] + search_region[2]))
+            else:
+                sx1 = 0
+                sx2 = img_w
+            sy1 = max(0, int(round(row_top - row_mh * 1.1)))
+            sy2 = min(img_h, int(round(row_bot + row_mh * 0.6)))
+            if sx2 > sx1 and sy2 > sy1:
+                tpl_reading = recognize_hand(
+                    captured,
+                    templates_dir,
+                    threshold=0.82,
+                    search_region=(sx1, sy1, sx2 - sx1, sy2 - sy1),
+                    use_band_hint=False,
+                )
+                if len(refined_tiles) < len(tpl_reading.tiles) <= 14:
+                    return tpl_reading
 
     return HandReading(
         tiles=refined_tiles,

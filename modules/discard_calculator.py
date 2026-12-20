@@ -349,6 +349,32 @@ def _evaluate_tenpai_candidate(
     return ev, best_yaku, best_points
 
 
+_YAOCHUU_INDICES = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
+
+
+def _candidate_wait_indices(counts_34: list[int], is_closed: bool) -> set[int]:
+    """上がり待ちになり得る牌種だけを厳密に絞って返す（計算結果は全探索と完全一致）。"""
+    waits: set[int] = set()
+    yaochuu_kinds = 0
+    for idx, qty in enumerate(counts_34):
+        if qty <= 0:
+            continue
+        waits.add(idx)
+        if idx < 27:
+            rank = idx % 9
+            if rank > 0:
+                waits.add(idx - 1)
+            if rank < 8:
+                waits.add(idx + 1)
+            if rank in (0, 8):
+                yaochuu_kinds += 1
+        else:
+            yaochuu_kinds += 1
+    if is_closed and yaochuu_kinds >= 11:
+        waits.update(_YAOCHUU_INDICES)
+    return waits
+
+
 def _two_step_tenpai_quality(
     shanten_calc: Shanten,
     after_34: list[int],
@@ -379,7 +405,7 @@ def _two_step_tenpai_quality(
                 use_kokushi=is_closed,
             ) == 0:
                 waits = 0
-                for w_idx in range(34):
+                for w_idx in _candidate_wait_indices(temp_34, is_closed):
                     w_rem = 4 - temp_34[w_idx]
                     if w_rem <= 0:
                         continue
