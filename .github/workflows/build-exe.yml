@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           VER=$(cat VERSION | tr -d '\r\n')
-          pyinstaller --noconfirm --onefile --windowed --icon "assets/app_icon.ico" --add-data "assets;assets" --add-data "models;models" --name "MahjongAssist-v${VER}" main.py
+          pyinstaller --noconfirm --onefile --windowed --icon "assets/app_icon.ico" --add-data "assets;assets" --add-data "models;models" --add-data "LICENSE;." --add-data "THIRD_PARTY_LICENSES.md;." --name "MahjongAssist-v${VER}" main.py
           echo "VER=${VER}" >> $GITHUB_ENV
 
       - name: Releasesに置く
@@ -43,8 +43,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v${VER}"
+          NOTES="Windows用のexeです。ダウンロードしてダブルクリックで起動します。
+※オフライン・CPU対戦の練習専用です。オンライン対人戦では使わないでください。
+※ライセンス：GNU AGPL-3.0（ソースコードはこのGitHubリポジトリで公開されています。詳細は同梱のLICENSEおよびTHIRD_PARTY_LICENSES.mdを参照してください）。"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/MahjongAssist-v${VER}.exe" --clobber
+            gh release upload "$TAG" "dist/MahjongAssist-v${VER}.exe" "LICENSE" "THIRD_PARTY_LICENSES.md" --clobber
           else
-            gh release create "$TAG" "dist/MahjongAssist-v${VER}.exe" --title "麻雀アシスト ${TAG}" --notes "Windows用のexeです。ダウンロードしてダブルクリックで起動します。"
+            gh release create "$TAG" "dist/MahjongAssist-v${VER}.exe" "LICENSE" "THIRD_PARTY_LICENSES.md" --title "麻雀アシスト ${TAG}" --notes "$NOTES"
           fi

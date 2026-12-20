@@ -18,12 +18,14 @@ from modules.tile_recognizer import (
     DetectedTile,
     HandReading,
     _apply_nms,
-    _group_rows,
     _offset,
-    _pick_hand_row,
+    absorb_lifted_tiles,
 )
 
 DEFAULT_MODEL_NAME = "mahjong-yolon-best.onnx"
+# 範囲指定時に手牌の枚数が足りないとき、少しだけゆるめて再確認するしきい値
+REGION_FALLBACK_CONF = 0.14
+_VALID_HAND_COUNTS = (2, 4, 5, 7, 8, 10, 11, 13, 14)
 
 # メタデータからクラス名が読めないときの保険（models/nano/mahjong-yolon-best.onnx と同じ順）
 FALLBACK_CLASS_NAMES: list[str] = [
@@ -176,15 +178,12 @@ def _detect_on_crop(
             )
         )
 
-    return _apply_nms(candidates, overlap_threshold=0.35)
+    return _apply_nms(candidates, overlap_threshold=0.25)
 
 
 # 大きな画面を、AIが読みやすい大きさの窓に分けて読むときの設定
 TILE_WINDOW = 640
 TILE_STRIDE = 480
-# AIの枠は大きさが少しばらつくので、同じ列とみなす高さの比を広めにとる
-AI_SIZE_LOW = 0.75
-AI_SIZE_HIGH = 1.33
 
 
 def _detect_tiled(
@@ -227,22 +226,89 @@ def _detect_tiled(
     return _apply_nms(found, overlap_threshold=0.35)
 
 
-def _pick_hand_row_in_region(tiles: list[DetectedTile]) -> tuple[list[DetectedTile], int, int]:
-    """ユーザーが指定した「手牌の範囲」の中から手牌の列を選ぶ。
+def _group_rows_ai(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
+    """AI検出向けに、同じ高さ付近・近い大きさの牌を1つの列にまとめる。
 
-    AI検出では牌の枠がわずかに狭くなりやすいため、指定範囲内では
-    小さな隙間（1枚の検出漏れなど）で右側の手牌を鳴き牌扱いして切り捨てないようにする。
+    YOLOの検出枠は牌の絵柄（特に字牌の「發」など）によって高さが2割ほど揺れるため、
+    テンプレート一致より少し広めに許容し、ホバーで少し浮いた牌も拾えるようにする。
+    """
+    rows: list[list[DetectedTile]] = []
+    for tile in sorted(tiles, key=lambda t: t.y + t.height / 2.0):
+        center = tile.y + tile.height / 2.0
+        for row in rows:
+            row_h = float(np.median([t.height for t in row]))
+            row_center = float(np.median([t.y + t.height / 2.0 for t in row]))
+            same_line = abs(center - row_center) <= max(1.0, row_h) * 0.45
+            same_size = 0.72 <= tile.height / max(1.0, row_h) <= 1.38
+            if same_line and same_size:
+                row.append(tile)
+                break
+        else:
+            rows.append([tile])
+    for row in rows:
+        row.sort(key=lambda t: t.x)
+    return rows
+
+
+def _pick_hand_row_ai(
+    tiles: list[DetectedTile],
+    prefer_bottom: bool,
+) -> tuple[list[DetectedTile], int, int]:
+    """AI検出結果から手牌の列を選び、2重検出と右側の鳴き牌を外す。
+
+    1. 横幅が中央値の0.65倍未満の極端に細い誤検出を除外する
+    2. 横の中心距離が牌幅の0.72倍未満の2枠は同じ1枚の2重検出とみなし、一致度が高い方を残す
+    3. 牌幅の1.35倍より大きく右側に離れた塊（鳴いた牌）を外す
     """
     if not tiles:
         return [], 0, 0
-    rows = _group_rows(tiles, AI_SIZE_LOW, AI_SIZE_HIGH)
+    rows = _group_rows_ai(tiles)
     rows_2 = [r for r in rows if len(r) >= 2] or rows
     biggest = max(r[0].height for r in rows_2)
-    big_rows = [r for r in rows_2 if r[0].height >= biggest * AI_SIZE_LOW]
-    best_row = max(big_rows, key=lambda r: (len(r), r[0].y))
+    big_rows = [r for r in rows_2 if r[0].height >= biggest * 0.85]
+    if prefer_bottom:
+        best_row = max(big_rows, key=lambda r: (r[0].y, len(r)))
+    else:
+        best_row = max(big_rows, key=lambda r: (len(r), r[0].y))
     best_row.sort(key=lambda t: t.x)
-    others = len(tiles) - len(best_row)
-    return best_row, 0, others
+
+    # 1. 極端に細い誤検出（1枚を2分割して検出した枠など）を外す
+    widths = [t.width for t in best_row]
+    median_w = float(np.median(widths)) if widths else 0.0
+    filtered = [t for t in best_row if t.width >= median_w * 0.65] if median_w > 0 else list(best_row)
+    if not filtered:
+        filtered = list(best_row)
+
+    # 2. 同一牌の2重検出（横の中心が近すぎる枠）を1枚にまとめる
+    deduped: list[DetectedTile] = [filtered[0]]
+    min_center_dist = median_w * 0.72
+    for curr in filtered[1:]:
+        prev = deduped[-1]
+        cx_prev = prev.x + prev.width / 2.0
+        cx_curr = curr.x + curr.width / 2.0
+        if abs(cx_curr - cx_prev) < min_center_dist:
+            if curr.score > prev.score:
+                deduped[-1] = curr
+            continue
+        deduped.append(curr)
+
+    # 2.5. 列から上へ少し浮き上がった牌を、鳴き牌分離の前に補う
+    deduped = absorb_lifted_tiles(deduped, tiles)
+
+    # 3. 右側に大きく離れた塊（鳴いた牌など）があれば手牌から外す
+    hand: list[DetectedTile] = [deduped[0]]
+    side_tiles = 0
+    for idx in range(1, len(deduped)):
+        prev = deduped[idx - 1]
+        curr = deduped[idx]
+        gap = curr.x - (prev.x + prev.width)
+        if gap > max(prev.width, median_w) * 1.35:
+            side_tiles = len(deduped) - idx
+            break
+        hand.append(curr)
+
+    others = max(0, len(tiles) - len(deduped))
+    return hand, side_tiles, others
 
 
 def recognize_hand_ai(
@@ -276,18 +342,37 @@ def recognize_hand_ai(
             return HandReading(tiles=[])
         crop = image[ry:y_end, rx:x_end]
         found = _detect_tiled(session, class_names, imgsz, crop, conf_threshold)
-        hand, side, others = _pick_hand_row_in_region(found)
-        return HandReading(
+        hand, side, others = _pick_hand_row_ai(found, prefer_bottom=False)
+        best = HandReading(
             tiles=_offset(hand, base_x + rx, base_y + ry),
             scale=1.0,
             side_tiles=side,
             other_tiles=others,
             all_found=_offset(found, base_x + rx, base_y + ry),
         )
+        # 範囲指定時に手牌の枚数が足りない場合だけ、少しゆるめて再確認する
+        if (
+            len(best.tiles) not in _VALID_HAND_COUNTS
+            and conf_threshold > REGION_FALLBACK_CONF
+        ):
+            loose_found = _detect_tiled(session, class_names, imgsz, crop, REGION_FALLBACK_CONF)
+            loose_hand, loose_side, loose_others = _pick_hand_row_ai(loose_found, prefer_bottom=False)
+            if (
+                len(best.tiles) < len(loose_hand) <= 14
+                and len(loose_hand) in _VALID_HAND_COUNTS
+            ):
+                best = HandReading(
+                    tiles=_offset(loose_hand, base_x + rx, base_y + ry),
+                    scale=1.0,
+                    side_tiles=loose_side,
+                    other_tiles=loose_others,
+                    all_found=_offset(loose_found, base_x + rx, base_y + ry),
+                )
+        return best
 
-    # 範囲未指定時：まず画面全体を読み、v2と同じ仕組みで捨て牌・鳴き牌を外す
+    # 範囲未指定時：まず画面全体を読み、AI向けの列選択で捨て牌・2重検出・鳴き牌を外す
     found_full = _detect_on_crop(session, class_names, imgsz, image, conf_threshold)
-    hand_full, side_full, others_full = _pick_hand_row(found_full, AI_SIZE_LOW, AI_SIZE_HIGH)
+    hand_full, side_full, others_full = _pick_hand_row_ai(found_full, prefer_bottom=True)
     best = HandReading(
         tiles=_offset(hand_full, base_x, base_y),
         scale=1.0,
@@ -302,7 +387,7 @@ def recognize_hand_ai(
         split_y = int(image.shape[0] * 0.5)
         crop_bottom = image[split_y:, :]
         found_bot = _detect_tiled(session, class_names, imgsz, crop_bottom, conf_threshold)
-        hand_bot, side_bot, others_bot = _pick_hand_row(found_bot, AI_SIZE_LOW, AI_SIZE_HIGH)
+        hand_bot, side_bot, others_bot = _pick_hand_row_ai(found_bot, prefer_bottom=True)
         if len(hand_bot) > len(best.tiles):
             best = HandReading(
                 tiles=_offset(hand_bot, base_x, base_y + split_y),

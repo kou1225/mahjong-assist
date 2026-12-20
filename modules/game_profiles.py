@@ -59,13 +59,18 @@ class GameProfileStore:
         )
 
     def _load(self) -> None:
-        profiles = [self._make_profile(DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME)]
+        default_name = DEFAULT_PROFILE_NAME
+        profiles: list[GameProfile] = []
         current_id = DEFAULT_PROFILE_ID
 
         if self.meta_path.is_file():
             try:
                 raw = json.loads(self.meta_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
+                    saved_default = str(raw.get("default_name", "")).strip()
+                    if saved_default:
+                        default_name = saved_default
+                    profiles = [self._make_profile(DEFAULT_PROFILE_ID, default_name)]
                     items = raw.get("profiles", [])
                     if isinstance(items, list):
                         seen_ids = {DEFAULT_PROFILE_ID}
@@ -88,13 +93,18 @@ class GameProfileStore:
                 profiles = [self._make_profile(DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME)]
                 current_id = DEFAULT_PROFILE_ID
 
+        if not profiles:
+            profiles = [self._make_profile(DEFAULT_PROFILE_ID, default_name)]
+
         self._profiles = profiles
         self._current_id = current_id
 
     def _save(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        default_profile = next((p for p in self._profiles if p.id == DEFAULT_PROFILE_ID), None)
         payload = {
             "current": self._current_id,
+            "default_name": default_profile.name if default_profile is not None else DEFAULT_PROFILE_NAME,
             "profiles": [
                 {"id": p.id, "name": p.name}
                 for p in self._profiles
@@ -144,6 +154,21 @@ class GameProfileStore:
         self._current_id = pid
         self._save()
         return profile
+
+    def rename_profile(self, profile_id: str, new_name: str) -> GameProfile:
+        cleaned = new_name.strip()
+        if not cleaned:
+            raise ValueError("ゲーム名を入力してください。")
+        if any(p.name == cleaned and p.id != profile_id for p in self._profiles):
+            raise ValueError(f"「{cleaned}」はすでに使われています。")
+
+        for idx, p in enumerate(self._profiles):
+            if p.id == profile_id:
+                updated = self._make_profile(p.id, cleaned)
+                self._profiles[idx] = updated
+                self._save()
+                return updated
+        raise ValueError("名前を変えるゲームが見つかりません。")
 
     def delete_profile(self, profile_id: str) -> GameProfile:
         if profile_id == DEFAULT_PROFILE_ID:

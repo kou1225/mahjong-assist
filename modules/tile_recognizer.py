@@ -26,6 +26,9 @@ COARSE_MARGIN = 0.15
 REFINE_RADIUS = 3
 # 2枚の重なりがこれ以上なら、一致度の低い方を消す
 OVERLAP_LIMIT = 0.3
+# 手牌の枚数が足りないとき、段階的に少しだけゆるめて再確認するしきい値
+LOOSE_THRESHOLDS = (0.78, 0.72)
+_VALID_HAND_COUNTS = (2, 4, 5, 7, 8, 10, 11, 13, 14)
 
 # 前回うまく読めた倍率（ソフトを閉じるまで覚えておき、次は最初に試す）
 _last_good_scale = 1.0
@@ -232,15 +235,8 @@ def _find_all(
     return _apply_nms(candidates)
 
 
-def _group_rows(
-    tiles: list[DetectedTile],
-    size_low: float = 0.85,
-    size_high: float = 1.18,
-) -> list[list[DetectedTile]]:
-    """同じ高さ・同じ大きさで並んだ牌ごとの列に分ける。
-
-    size_low / size_high は「同じ大きさ」とみなす高さの比の範囲。
-    """
+def _group_rows(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
+    """同じ高さ・同じ大きさで並んだ牌ごとの列に分ける。"""
     rows: list[list[DetectedTile]] = []
     for tile in sorted(tiles, key=lambda t: t.y + t.height / 2):
         center = tile.y + tile.height / 2
@@ -248,7 +244,7 @@ def _group_rows(
             ref = row[0]
             row_center = sum(t.y + t.height / 2 for t in row) / len(row)
             same_line = abs(center - row_center) <= ref.height * 0.35
-            same_size = size_low <= tile.height / max(1, ref.height) <= size_high
+            same_size = 0.85 <= tile.height / max(1, ref.height) <= 1.18
             if same_line and same_size:
                 row.append(tile)
                 break
@@ -287,11 +283,59 @@ def _split_hand_and_side(row: list[DetectedTile]) -> tuple[list[DetectedTile], i
     return hand, side
 
 
-def _pick_hand_row(
-    tiles: list[DetectedTile],
-    size_low: float = 0.85,
-    size_high: float = 1.18,
-) -> tuple[list[DetectedTile], int, int]:
+def absorb_lifted_tiles(
+    hand: list[DetectedTile],
+    all_tiles: list[DetectedTile],
+) -> list[DetectedTile]:
+    """手牌の列から上へ少し浮き上がった牌（選択・ホバー中の牌）を補う。
+
+    河（捨て牌）や鳴いた牌を混ぜないよう、以下の条件をすべて満たす候補だけを取り込む。
+    1. 高さが手牌中央値の 0.80〜1.25 倍、幅が 0.70〜1.30 倍
+    2. 上端が手牌中央値より上、かつ高さの 0.60 倍以内の浮き上がり
+    3. 左右位置が手牌の端から牌幅の 1.2 倍以内
+    4. 既存の手牌どの牌とも横の中心距離が牌幅の 0.70 倍以上離れている
+    """
+    if not hand or not all_tiles:
+        return hand
+
+    row_h = float(np.median([t.height for t in hand]))
+    row_w = float(np.median([t.width for t in hand]))
+    row_y = float(np.median([t.y for t in hand]))
+    if row_h <= 0 or row_w <= 0:
+        return hand
+
+    min_x = min(t.x for t in hand)
+    max_x = max(t.x for t in hand)
+
+    result = list(hand)
+    existing_ids = {id(t) for t in hand}
+    existing_boxes = {(t.x, t.y, t.width, t.height) for t in hand}
+
+    for cand in sorted(all_tiles, key=lambda t: t.score, reverse=True):
+        if id(cand) in existing_ids:
+            continue
+        box = (cand.x, cand.y, cand.width, cand.height)
+        if box in existing_boxes:
+            continue
+        if not (0.80 <= cand.height / row_h <= 1.25 and 0.70 <= cand.width / row_w <= 1.30):
+            continue
+        lift = row_y - cand.y
+        if not (0 < lift <= row_h * 0.60):
+            continue
+        if not (min_x - row_w * 1.2 <= cand.x <= max_x + row_w * 1.2):
+            continue
+        cand_cx = cand.x + cand.width / 2.0
+        if any(abs(cand_cx - (t.x + t.width / 2.0)) < row_w * 0.70 for t in result):
+            continue
+        result.append(cand)
+        existing_ids.add(id(cand))
+        existing_boxes.add(box)
+
+    result.sort(key=lambda t: t.x)
+    return result
+
+
+def _pick_hand_row(tiles: list[DetectedTile]) -> tuple[list[DetectedTile], int, int]:
     """見つけた牌から手牌の列を選ぶ。（手牌, 外した横の牌の数, 列以外の牌の数）
 
     手牌はふつう、画面でいちばん大きく、いちばん下に並んでいる。
@@ -299,13 +343,14 @@ def _pick_hand_row(
     """
     if not tiles:
         return [], 0, 0
-    rows = _group_rows(tiles, size_low, size_high)
+    rows = _group_rows(tiles)
     rows_2 = [r for r in rows if len(r) >= 2] or rows
     biggest = max(r[0].height for r in rows_2)
-    big_rows = [r for r in rows_2 if r[0].height >= biggest * size_low]
+    big_rows = [r for r in rows_2 if r[0].height >= biggest * 0.9]
     best_row = max(big_rows, key=lambda r: r[0].y)
+    best_row = absorb_lifted_tiles(best_row, tiles)
     hand, side = _split_hand_and_side(best_row)
-    others = len(tiles) - len(best_row)
+    others = max(0, len(tiles) - len(best_row))
     return hand, side, others
 
 
@@ -373,6 +418,28 @@ def recognize_hand(
 
     if best.tiles:
         _last_good_scale = best.scale
+
+    # 手牌の枚数が足りない（光沢やホバーで抜けた等）場合だけ、段階的に少しゆるめて補う
+    if (
+        len(best.tiles) not in _VALID_HAND_COUNTS
+        and (len(best.tiles) >= 4 or (search_region is not None and len(best.tiles) >= 1))
+    ):
+        loose_limit = max(max_per_template, 24)
+        for loose_th in LOOSE_THRESHOLDS:
+            if loose_th >= threshold:
+                continue
+            loose_found = _find_all(image, templates, best.scale, loose_th, loose_limit)
+            loose_hand, loose_side, loose_others = _pick_hand_row(loose_found)
+            if len(best.tiles) < len(loose_hand) <= 14:
+                best = HandReading(
+                    tiles=_offset(loose_hand, base_x, base_y),
+                    scale=best.scale,
+                    side_tiles=loose_side,
+                    other_tiles=loose_others,
+                    all_found=_offset(loose_found, base_x, base_y),
+                )
+                if len(best.tiles) in _VALID_HAND_COUNTS:
+                    break
     return best
 
 

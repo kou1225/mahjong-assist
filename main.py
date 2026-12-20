@@ -12,6 +12,7 @@ from typing import Optional
 import numpy as np
 
 from modules.ai_recognizer import DEFAULT_MODEL_NAME, recognize_hand_ai, resolve_model_path
+from modules.auto_register import auto_register_from_tiles, auto_register_verified_slots
 from modules.call_advisor import (
     CALL_BUTTON_ITEMS,
     CALL_HAND_COUNTS,
@@ -52,7 +53,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v3"
+APP_VERSION = "v4"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -89,6 +90,7 @@ class HandSlot:
 
     var: tk.StringVar
     rect: Optional[tuple[int, int, int, int]]  # (x, y, width, height)。手動追加時は None
+    edited: bool = False
 
 
 def _format_shanten(shanten: int) -> str:
@@ -191,6 +193,7 @@ class MahjongAssistApp:
 
         self.mode_var = tk.StringVar(value=MODE_AI)
         self.auto_scan_var = tk.BooleanVar(value=False)
+        self.auto_register_var = tk.BooleanVar(value=False)
         self.game_var = tk.StringVar(value=self.current_profile.name)
         self.scan_region: Optional[tuple[int, int, int, int]] = load_scan_region(self.scan_region_path)
         self.model_path: Optional[Path] = resolve_model_path(BASE_DIR, DEFAULT_MODEL_NAME)
@@ -290,6 +293,14 @@ class MahjongAssistApp:
 
         tk.Button(
             game_frame,
+            text="名前変更",
+            command=self._rename_game_profile,
+            padx=8,
+            pady=2,
+        ).pack(side="left", padx=(0, 4))
+
+        tk.Button(
+            game_frame,
             text="削除",
             command=self._delete_game_profile,
             padx=8,
@@ -318,15 +329,26 @@ class MahjongAssistApp:
             variable=self.mode_var,
             value=MODE_TEMPLATE,
             command=self._on_mode_changed,
-        ).pack(side="left", padx=(0, 16))
+        ).pack(side="left")
+
+        auto_row = tk.Frame(mode_frame)
+        auto_row.pack(fill="x", pady=(2, 0))
 
         self.auto_check = tk.Checkbutton(
-            mode_row,
+            auto_row,
             text="自動で読み込む（約1.5秒ごと）",
             variable=self.auto_scan_var,
             command=self._on_toggle_auto_scan,
         )
-        self.auto_check.pack(side="left")
+        self.auto_check.pack(side="left", padx=(0, 12))
+
+        self.auto_register_check = tk.Checkbutton(
+            auto_row,
+            text="未登録の牌を自動登録（AI時・上書きなし）",
+            variable=self.auto_register_var,
+            command=self._on_toggle_auto_register,
+        )
+        self.auto_register_check.pack(side="left")
 
         self.status_info_label = tk.Label(self._content, text="", anchor="w", fg="#4a4a4a", font=("Meiryo UI", 9))
         self.status_info_label.pack(fill="x", pady=(0, 4))
@@ -525,11 +547,44 @@ class MahjongAssistApp:
             return
         self._apply_profile(profile)
 
+    def _rename_game_profile(self) -> None:
+        name = simpledialog.askstring(
+            "ゲーム名を変更する",
+            "新しいゲーム名を入力してください：",
+            initialvalue=self.current_profile.name,
+            parent=self.root,
+        )
+        if name is None:
+            return
+        try:
+            updated = self.profile_store.rename_profile(self.current_profile.id, name)
+        except ValueError as exc:
+            messagebox.showwarning("変更できません", str(exc), parent=self.root)
+            return
+        except OSError as exc:
+            messagebox.showerror("保存エラー", f"名前の保存に失敗しました：\n{exc}", parent=self.root)
+            return
+
+        self.current_profile = updated
+        self._refresh_game_combo()
+        if self.register_window is not None:
+            try:
+                if self.register_window.winfo_exists():
+                    self.register_window.title(f"牌の画像を登録する（{updated.name}）")
+            except tk.TclError:
+                pass
+        if self.region_window is not None:
+            try:
+                if self.region_window.winfo_exists():
+                    self.region_window.title(f"読み取り範囲を設定する（{updated.name}）")
+            except tk.TclError:
+                pass
+
     def _delete_game_profile(self) -> None:
         if self.current_profile.id == DEFAULT_PROFILE_ID:
             messagebox.showinfo(
                 "削除できません",
-                f"「{self.current_profile.name}」は消せません。\n追加したゲームだけ削除できます。",
+                f"「{self.current_profile.name}」（最初の枠）は消せません。\n追加したゲームだけ削除できます。",
                 parent=self.root,
             )
             return
@@ -594,6 +649,15 @@ class MahjongAssistApp:
                 self.summary_text.set("練習用ゲーム画面を開いて「画面を読み取って計算する」を押してください。")
             else:
                 self.summary_text.set("まだ牌の画像が登録されていません。「牌の画像を登録する」から登録してください。")
+
+    def _on_toggle_auto_register(self) -> None:
+        if self.auto_register_var.get() and self.mode_var.get() != MODE_AI:
+            messagebox.showinfo(
+                "お知らせ",
+                "自動登録は「AIで読む（登録なし）」を選んでいるときに動きます。\n"
+                "未登録の牌だけ自動で保存し、登録済みの牌は上書きしません。",
+                parent=self.root,
+            )
 
     def _on_toggle_auto_scan(self) -> None:
         if self.auto_scan_var.get():
@@ -720,6 +784,8 @@ class MahjongAssistApp:
             on_saved_callback=self._update_status_line,
             on_before_capture=self._hide_overlay,
             game_name=self.current_profile.name,
+            model_path=self.model_path,
+            scan_region=self.scan_region,
         )
 
     def _open_region_window(self) -> None:
@@ -739,6 +805,12 @@ class MahjongAssistApp:
     def _on_region_changed(self, region: Optional[tuple[int, int, int, int]]) -> None:
         self.scan_region = region
         self._last_frame_bgr = None
+        if self.register_window is not None:
+            try:
+                if self.register_window.winfo_exists():
+                    self.register_window.scan_region = region
+            except tk.TclError:
+                pass
         try:
             save_scan_region(self.scan_region_path, region)
         except OSError as exc:
@@ -827,7 +899,10 @@ class MahjongAssistApp:
                 "AIで牌を読み取っています…" if mode == MODE_AI else "登録した画像で牌を読み取っています…（数秒かかることがあります）"
             )
 
-        result_box: dict[str, object] = {}
+        result_box: dict[str, object] = {
+            "mode": mode,
+            "templates_dir": templates_dir,
+        }
 
         def work() -> None:
             try:
@@ -875,15 +950,32 @@ class MahjongAssistApp:
             if not isinstance(buttons, CallButtonsDetected):
                 buttons = CallButtonsDetected()
             if isinstance(reading, HandReading):
-                self._show_reading(reading, buttons=buttons)
+                scan_mode = result_box.get("mode")
+                scan_templates_dir = result_box.get("templates_dir")
+                self._show_reading(
+                    reading,
+                    buttons=buttons,
+                    scan_mode=scan_mode if isinstance(scan_mode, str) else None,
+                    scan_templates_dir=scan_templates_dir if isinstance(scan_templates_dir, Path) else None,
+                )
 
         if self.auto_scan_var.get():
             self._schedule_auto_scan(self._next_auto_interval_ms())
+
+    def _refresh_register_window_if_open(self) -> None:
+        if self.register_window is not None:
+            try:
+                if self.register_window.winfo_exists():
+                    self.register_window.refresh_from_disk()
+            except tk.TclError:
+                pass
 
     def _show_reading(
         self,
         reading: HandReading,
         buttons: Optional[CallButtonsDetected] = None,
+        scan_mode: Optional[str] = None,
+        scan_templates_dir: Optional[Path] = None,
     ) -> None:
         detected = reading.tiles
         self._reading_notes = self._make_reading_notes(reading)
@@ -894,6 +986,28 @@ class MahjongAssistApp:
             )
             for tile in detected
         ]
+        if (
+            detected
+            and self.auto_register_var.get()
+            and scan_mode == MODE_AI
+            and scan_templates_dir == self.templates_dir
+            and self._last_frame_bgr is not None
+        ):
+            saved = auto_register_from_tiles(
+                self._last_frame_bgr,
+                detected,
+                self.templates_dir,
+                offset_x=self._last_screen_offset[0],
+                offset_y=self._last_screen_offset[1],
+            )
+            if saved:
+                self._update_status_line()
+                self._refresh_register_window_if_open()
+                names = "・".join(code_to_label(c).split("（")[0] for c in saved[:6])
+                suffix = " ほか" if len(saved) > 6 else ""
+                self._reading_notes.append(
+                    f"※未登録の牌を自動登録しました（{len(saved)}種：{names}{suffix}）"
+                )
         self._render_slots()
 
         if not detected:
@@ -940,8 +1054,10 @@ class MahjongAssistApp:
             )
         return notes
 
-    def _on_slot_manual_edit(self, _event: Optional[tk.Event] = None) -> None:
+    def _on_slot_manual_edit(self, slot: Optional[HandSlot] = None) -> None:
         """ユーザーが手で牌を直したときに、自動読み込みによる上書きを防ぐ。"""
+        if slot is not None:
+            slot.edited = True
         if self.auto_scan_var.get():
             self.auto_scan_var.set(False)
             self._cancel_auto_scan()
@@ -979,7 +1095,7 @@ class MahjongAssistApp:
                 state="readonly",
                 width=12,
             )
-            combo.bind("<<ComboboxSelected>>", self._on_slot_manual_edit)
+            combo.bind("<<ComboboxSelected>>", lambda _e, s=slot: self._on_slot_manual_edit(s))
             combo.grid(row=row + 1, column=col, padx=2, pady=(0, 3))
 
     def _add_empty_slot(self) -> None:
@@ -995,6 +1111,40 @@ class MahjongAssistApp:
         self._hide_overlay()
         if not keep_notes:
             self._reading_notes = []
+            if self.auto_register_var.get() and self._last_frame_bgr is not None:
+                verified_items: list[tuple[str, tuple[int, int, int, int]]] = []
+                edited_slots: list[HandSlot] = []
+                for slot in self.slots:
+                    if not slot.edited:
+                        continue
+                    edited_slots.append(slot)
+                    if slot.rect is None:
+                        continue
+                    label = slot.var.get()
+                    if label == EXCLUDE_LABEL:
+                        continue
+                    tile = TILE_BY_LABEL.get(label)
+                    if tile is None:
+                        continue
+                    verified_items.append((tile.code, slot.rect))
+                if verified_items:
+                    saved = auto_register_verified_slots(
+                        self._last_frame_bgr,
+                        verified_items,
+                        self.templates_dir,
+                        offset_x=self._last_screen_offset[0],
+                        offset_y=self._last_screen_offset[1],
+                    )
+                    if saved:
+                        self._update_status_line()
+                        self._refresh_register_window_if_open()
+                        names = "・".join(code_to_label(c).split("（")[0] for c in saved[:6])
+                        suffix = " ほか" if len(saved) > 6 else ""
+                        self._reading_notes.append(
+                            f"※手で直した未登録の牌を自動登録しました（{len(saved)}種：{names}{suffix}）"
+                        )
+                for slot in edited_slots:
+                    slot.edited = False
 
         active_codes: list[str] = []
         active_rects: list[Optional[tuple[int, int, int, int]]] = []

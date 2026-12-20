@@ -76,6 +76,12 @@ class RegionSelectorWindow(tk.Toplevel):
         self._selection_rect_id: Optional[int] = None
         self._selected_region: Optional[tuple[int, int, int, int]] = None
 
+        # モニター解像度に合わせてキャンバス上限を自動調整（ボタンの見切れ防止）
+        scr_w = self.winfo_screenwidth()
+        scr_h = self.winfo_screenheight()
+        self._max_canvas_w = min(MAX_CANVAS_W, max(480, int(scr_w * 0.72)))
+        self._max_canvas_h = min(440, max(260, int(scr_h * 0.52)))
+
         self._build_ui()
         self._update_region_label()
 
@@ -85,7 +91,8 @@ class RegionSelectorWindow(tk.Toplevel):
             text=(
                 "①「画面を取り込む」を押す → "
                 "② 手牌が並んでいる範囲をマウスで四角く囲む → "
-                "③「この範囲に決める」を押してください"
+                "③「この範囲に決める」を押してください\n"
+                "※ 右側の鳴いた牌や捨て牌は入れず、自分の手牌が並ぶ範囲だけを囲むと正確です。"
             ),
             anchor="w",
             justify="left",
@@ -109,20 +116,48 @@ class RegionSelectorWindow(tk.Toplevel):
         self.region_label = tk.Label(top_bar, text="", anchor="w")
         self.region_label.pack(side="left")
 
+        # 決定・解除・閉じるボタンも上部に置いて、小さい画面でも見切れないようにする
+        btn_bar = tk.Frame(self, padx=10, pady=4)
+        btn_bar.pack(fill="x")
+
+        tk.Button(
+            btn_bar,
+            text="この範囲に決める",
+            command=self._apply_region,
+            padx=12,
+            pady=4,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            btn_bar,
+            text="範囲を解除（画面全体に戻す）",
+            command=self._clear_region,
+            padx=10,
+            pady=4,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            btn_bar,
+            text="閉じる",
+            command=self.destroy,
+            padx=12,
+            pady=4,
+        ).pack(side="right")
+
         canvas_frame = tk.LabelFrame(self, text="スクリーンショット（青い枠＝今の範囲 ／ 赤い枠＝新しく選んだ範囲）")
-        canvas_frame.pack(padx=10, pady=6)
+        canvas_frame.pack(padx=10, pady=4)
 
         self.canvas = tk.Canvas(
             canvas_frame,
-            width=MAX_CANVAS_W,
-            height=MAX_CANVAS_H,
+            width=self._max_canvas_w,
+            height=self._max_canvas_h,
             bg="#2b2b2b",
             cursor="crosshair",
         )
         self.canvas.pack()
         self.canvas.create_text(
-            MAX_CANVAS_W // 2,
-            MAX_CANVAS_H // 2,
+            self._max_canvas_w // 2,
+            self._max_canvas_h // 2,
             text="まだ画面を取り込んでいません。\n上の「画面を取り込む（撮り直す）」を押してください。",
             fill="#e0e0e0",
             justify="center",
@@ -131,33 +166,6 @@ class RegionSelectorWindow(tk.Toplevel):
         self.canvas.bind("<ButtonPress-1>", self._on_mouse_down)
         self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
-
-        btn_bar = tk.Frame(self, padx=10, pady=8)
-        btn_bar.pack(fill="x")
-
-        tk.Button(
-            btn_bar,
-            text="この範囲に決める",
-            command=self._apply_region,
-            padx=12,
-            pady=5,
-        ).pack(side="left", padx=(0, 8))
-
-        tk.Button(
-            btn_bar,
-            text="範囲を解除（画面全体に戻す）",
-            command=self._clear_region,
-            padx=10,
-            pady=5,
-        ).pack(side="left", padx=(0, 8))
-
-        tk.Button(
-            btn_bar,
-            text="閉じる",
-            command=self.destroy,
-            padx=12,
-            pady=5,
-        ).pack(side="right")
 
         self.status_label = tk.Label(self, text="", anchor="w", padx=10, pady=4, fg="#1a5fb4")
         self.status_label.pack(fill="x")
@@ -221,7 +229,7 @@ class RegionSelectorWindow(tk.Toplevel):
 
     def _show_captured_image(self, image_bgr: np.ndarray) -> None:
         src_h, src_w = image_bgr.shape[:2]
-        self._display_scale = min(MAX_CANVAS_W / src_w, MAX_CANVAS_H / src_h, 1.0)
+        self._display_scale = min(self._max_canvas_w / src_w, self._max_canvas_h / src_h, 1.0)
         disp_w = max(1, int(round(src_w * self._display_scale)))
         disp_h = max(1, int(round(src_h * self._display_scale)))
 
