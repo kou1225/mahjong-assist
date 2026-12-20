@@ -1,7 +1,7 @@
 """麻雀アシスト（オフライン練習専用）のメイン画面。"""
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 from pathlib import Path
 import sys
 import threading
@@ -35,6 +35,7 @@ from modules.discard_calculator import (
     TARGET_YAKU_CHIITOI,
     TARGET_YAKU_CHOICES,
     TARGET_YAKU_KOKUSHI,
+    TARGET_YAKU_RIICHI,
     DiscardAnalysis,
     calculate_best_discard,
 )
@@ -77,7 +78,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v6"
+APP_VERSION = "v7"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -247,6 +248,7 @@ class MahjongAssistApp:
         self.game_var = tk.StringVar(value=self.current_profile.name)
         self._target_yaku_by_label = {label: code for code, label in TARGET_YAKU_CHOICES}
         self.target_yaku_var = tk.StringVar(value=TARGET_YAKU_CHOICES[0][1])
+        self.call_assist_var = tk.BooleanVar(value=True)
         self.scan_region: Optional[tuple[int, int, int, int]] = load_scan_region(self.scan_region_path)
         self.model_path: Optional[Path] = resolve_model_path(BASE_DIR, DEFAULT_MODEL_NAME)
 
@@ -375,10 +377,18 @@ class MahjongAssistApp:
             textvariable=self.target_yaku_var,
             values=[label for _code, label in TARGET_YAKU_CHOICES],
             state="readonly",
-            width=32,
+            width=28,
         )
         self.target_yaku_combo.pack(side="left")
         self.target_yaku_combo.bind("<<ComboboxSelected>>", self._on_target_yaku_changed)
+
+        self.call_assist_check = tk.Checkbutton(
+            yaku_frame,
+            text="鳴きの補助（ポン・チー・カン）",
+            variable=self.call_assist_var,
+            command=self._on_toggle_call_assist,
+        )
+        self.call_assist_check.pack(side="left", padx=(8, 0))
 
         # 読み取り方切りかえ＋自動読み込み
         mode_frame = tk.LabelFrame(self._content, text="読み取り方", padx=8, pady=5)
@@ -570,6 +580,28 @@ class MahjongAssistApp:
     def _on_target_yaku_changed(self, _event: Optional[tk.Event] = None) -> None:
         if self.slots:
             self._recalculate_from_slots(keep_notes=True, buttons=self._last_call_buttons)
+
+    def _on_toggle_call_assist(self) -> None:
+        if self.slots:
+            self._recalculate_from_slots(keep_notes=True, buttons=self._last_call_buttons)
+        elif not self.call_assist_var.get():
+            self._hide_overlay()
+
+    def _show_call_assist_disabled(self, count: int) -> None:
+        self._last_call_analysis = None
+        self._last_call_codes = []
+        self._last_call_rects = []
+        self._last_call_buttons = CallButtonsDetected()
+        self._last_discard_analysis = None
+        self._last_discard_codes = []
+        self._last_discard_rects = []
+        self.headline_label.config(fg="#1f2328")
+        self.headline_text.set("鳴きの補助はOFFです（ツモ待ち）")
+        self.summary_text.set(
+            f"今の手牌は {count} 枚です。牌を1枚引いて {count + 1} 枚になると切る牌を計算します。\n"
+            "（ポン・チー・カンの案内を出したいときは「鳴きの補助」にチェックを入れてください）"
+        )
+        self.detail_text.set("\n".join(self._reading_notes))
 
     def _refresh_game_combo(self) -> None:
         profiles = self.profile_store.list_profiles()
@@ -1186,9 +1218,10 @@ class MahjongAssistApp:
                 f"※手牌の右に離れて並んだ牌が {reading.side_tiles} 枚あったので、"
                 "鳴いた牌とみなして外しました。"
             )
-        if len(reading.tiles) in (2, 4, 5, 7, 8, 10, 11) and not reading.side_tiles:
+        expected_side = 3 * ((14 - len(reading.tiles)) // 3)
+        if len(reading.tiles) in (2, 4, 5, 7, 8, 10, 11) and reading.side_tiles < expected_side:
             notes.append(
-                f"※手牌が {len(reading.tiles)} 枚でしたが、鳴いた牌は見つかりませんでした。"
+                f"※手牌が {len(reading.tiles)} 枚でしたが、鳴いた牌が足りないようです。"
                 "鳴いていないなら読みもれなので、「牌を1枚追加する」で足してください。"
             )
         if reading.other_tiles:
@@ -1309,13 +1342,26 @@ class MahjongAssistApp:
 
         target_yaku = self._current_target_yaku()
         if len(active_codes) in CALL_HAND_COUNTS:
-            call_analysis = analyze_calls(active_codes, target_yaku=target_yaku)
-            self._show_call_analysis(
-                call_analysis,
-                active_codes,
-                active_rects,
-                buttons=buttons if buttons is not None else CallButtonsDetected(),
-            )
+            if self.call_assist_var.get():
+                call_analysis = analyze_calls(active_codes, target_yaku=target_yaku)
+                self._show_call_analysis(
+                    call_analysis,
+                    active_codes,
+                    active_rects,
+                    buttons=buttons if buttons is not None else CallButtonsDetected(),
+                )
+            else:
+                # 鳴きの補助OFFでも、テンパイ中は待ち牌とロンの案内だけは出す
+                call_analysis = analyze_calls(active_codes, target_yaku=target_yaku)
+                if call_analysis.error_message is None and call_analysis.current_shanten <= 0:
+                    self._show_call_analysis(
+                        dc_replace(call_analysis, pon_options=[], chi_options=[]),
+                        active_codes,
+                        active_rects,
+                        buttons=buttons if buttons is not None else CallButtonsDetected(),
+                    )
+                else:
+                    self._show_call_assist_disabled(len(active_codes))
             return
 
         self._last_call_analysis = None
@@ -1421,6 +1467,15 @@ class MahjongAssistApp:
             )
             return
 
+        # 鳴きの補助OFFのときは、ポン・チー・カンの枠・案内は出さない（テンパイの待ち・ロンの案内だけ出す）
+        if not self.call_assist_var.get():
+            if analysis.current_shanten > 0:
+                self._last_blue_rects = []
+                self.call_overlay.hide()
+                self.call_banner.hide()
+                return
+            buttons = CallButtonsDetected()
+
         colored_rects = self._pick_call_highlight_rects(analysis, active_codes, active_rects, buttons)
         if colored_rects:
             self._last_blue_rects = [rect for rect, _c in colored_rects]
@@ -1437,7 +1492,14 @@ class MahjongAssistApp:
             pon_ok = pon if buttons.has_pon else []
             chi_ok = chi if buttons.has_chi else []
             if analysis.current_shanten <= 0 or (not pon_ok and not chi_ok):
-                if buttons.has_kan and not buttons.has_pon and not buttons.has_chi:
+                if (
+                    analysis.current_shanten > 0
+                    and analysis.is_closed
+                    and self._current_target_yaku() == TARGET_YAKU_RIICHI
+                ):
+                    title = "今はスルー（リーチ狙い中）"
+                    sub = "リーチ狙いのためポン・チー・カンはしません"
+                elif buttons.has_kan and not buttons.has_pon and not buttons.has_chi:
                     title = "カンはしない（スルー）"
                     sub = "相手からのカンは損になりやすいためスルーがおすすめ"
                 else:
@@ -1585,12 +1647,28 @@ class MahjongAssistApp:
         chi = analysis.chi_options
         if not pon and not chi:
             self.headline_label.config(fg="#1f2328")
-            self.headline_text.set("今は鳴かないのがおすすめ")
-            self.summary_text.set(
-                f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
-                "鳴くと役なしになりやすいため、牌を引いて（ツモして）進めるのがおすすめです。"
-                "（読み取りもれは「牌を1枚追加する」で足せます）"
-            )
+            target_yaku = self._current_target_yaku()
+            if analysis.is_closed and target_yaku == TARGET_YAKU_RIICHI:
+                self.headline_text.set("リーチ狙い中（鳴かずにツモ待ち）")
+                self.summary_text.set(
+                    f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
+                    "リーチ狙いのため、ポン・チー・カンはせず牌を引いて進めます。"
+                    "（読み取りもれは「牌を1枚追加する」で足せます）"
+                )
+            elif analysis.is_closed and target_yaku in (TARGET_YAKU_CHIITOI, TARGET_YAKU_KOKUSHI):
+                self.headline_text.set("鳴かずにツモ待ち（指定役狙い中）")
+                self.summary_text.set(
+                    f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
+                    "この役は鳴くと作れないため、牌を引いて進めます。"
+                    "（読み取りもれは「牌を1枚追加する」で足せます）"
+                )
+            else:
+                self.headline_text.set("今は鳴かないのがおすすめ")
+                self.summary_text.set(
+                    f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
+                    "鳴くと役なしになりやすいため、牌を引いて（ツモして）進めるのがおすすめです。"
+                    "（読み取りもれは「牌を1枚追加する」で足せます）"
+                )
             self.detail_text.set("\n".join(self._reading_notes))
             self._update_call_banner(analysis, active_codes, active_rects, btns)
             return
@@ -1667,8 +1745,12 @@ class MahjongAssistApp:
             )
             return extra_lines
 
-        # 優先2：暗カンOK（ピンク枠。門前限定の役を指定しているときは勧めない）
-        if self._current_target_yaku() in (TARGET_YAKU_CHIITOI, TARGET_YAKU_KOKUSHI):
+        # 優先2：暗カンOK（ピンク枠。鳴きの補助OFF時・門前限定の役／リーチを指定しているときは勧めない）
+        if not self.call_assist_var.get() or self._current_target_yaku() in (
+            TARGET_YAKU_RIICHI,
+            TARGET_YAKU_CHIITOI,
+            TARGET_YAKU_KOKUSHI,
+        ):
             ankan_opts: list[AnkanOption] = []
         else:
             ankan_opts = analyze_ankan(active_codes) if active_codes else []
@@ -1704,12 +1786,16 @@ class MahjongAssistApp:
             return extra_lines
 
         # 優先3：形を崩す／遠いカンボタン検知
-        if buttons.has_kan:
+        if self.call_assist_var.get() and buttons.has_kan:
             self._last_blue_rects = []
             self.call_overlay.hide()
+            if self._current_target_yaku() == TARGET_YAKU_RIICHI:
+                kan_sub = "リーチ狙いのため鳴かずに赤い枠の牌を切る"
+            else:
+                kan_sub = ankan_opts[0].reason if ankan_opts else "今はカンせず、赤い枠の牌を切るのが安全"
             self.call_banner.show_message(
                 title="カンはしない（そのまま切る）",
-                subtitle=ankan_opts[0].reason if ankan_opts else "今はカンせず、赤い枠の牌を切るのが安全",
+                subtitle=kan_sub,
                 accent_color="#e01b24",
                 anchor_x=anchor_x,
                 anchor_y=anchor_y,

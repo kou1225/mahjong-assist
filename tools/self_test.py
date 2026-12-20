@@ -208,6 +208,17 @@ def check_v6():
             r = ai.recognize_hand_hybrid(cap, pathlib.Path("x"), folder)
             check("ハイブリッド: 登録画像がある牌は正しく読み直す", [t.code for t in r.tiles] == hand,
                   [t.code for t in r.tiles])
+
+            # AIが途中・両端の牌を見落としても、登録画像で補う
+            def fake_miss(_cap, _model, conf_threshold=0.22, search_region=None):
+                tiles = [DetectedTile(c, x, y, synth.TW, synth.TH, 0.6)
+                         for i, (c, x, y) in enumerate(boxes) if i not in (0, 6, 13)]
+                return ai.HandReading(tiles=tiles, scale=1.0, all_found=tiles)
+
+            ai.recognize_hand_ai = fake_miss
+            r = ai.recognize_hand_hybrid(cap, pathlib.Path("x"), folder)
+            check("ハイブリッド: AIが見落とした牌を登録画像で補う", [t.code for t in r.tiles] == hand,
+                  [t.code for t in r.tiles])
     finally:
         ai.recognize_hand_ai = real
 

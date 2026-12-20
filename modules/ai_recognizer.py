@@ -313,6 +313,24 @@ def _pick_hand_row_ai(
     return hand, side_tiles, others
 
 
+def _has_internal_gap(tiles: list[DetectedTile]) -> bool:
+    """手牌の列の途中に、牌1枚分近い抜け（すき間）があるか判定する。"""
+    if len(tiles) < 2:
+        return False
+    ordered = sorted(tiles, key=lambda t: t.x)
+    widths = [t.width for t in ordered if t.width > 0]
+    if not widths:
+        return False
+    median_w = float(np.median(widths))
+    for i in range(1, len(ordered)):
+        prev = ordered[i - 1]
+        curr = ordered[i]
+        gap = curr.x - (prev.x + prev.width)
+        if gap >= median_w * 0.65:
+            return True
+    return False
+
+
 def _recognize_on_region(
     session: ort.InferenceSession,
     class_names: list[str],
@@ -341,16 +359,17 @@ def _recognize_on_region(
         other_tiles=others,
         all_found=_offset(found, base_x + rx, base_y + ry),
     )
-    # 範囲指定時に手牌の枚数が足りない場合だけ、少しゆるめて再確認する
-    if (
+    # 範囲指定時や列の途中にすき間があるときは、少しゆるめて再確認する（14枚→13枚の取りこぼし対策）
+    needs_retry = (
         len(best.tiles) not in _VALID_HAND_COUNTS
-        and conf_threshold > REGION_FALLBACK_CONF
-    ):
+        or (len(best.tiles) < 14 and _has_internal_gap(best.tiles))
+    )
+    if needs_retry and conf_threshold > REGION_FALLBACK_CONF:
         loose_found = _detect_tiled(session, class_names, imgsz, crop, REGION_FALLBACK_CONF)
         loose_hand, loose_side, loose_others = _pick_hand_row_ai(loose_found, prefer_bottom=prefer_bottom)
         if (
             len(best.tiles) < len(loose_hand) <= 14
-            and len(loose_hand) in _VALID_HAND_COUNTS
+            and (len(loose_hand) in _VALID_HAND_COUNTS or not _has_internal_gap(loose_hand))
         ):
             best = HandReading(
                 tiles=_offset(loose_hand, base_x + rx, base_y + ry),
@@ -460,6 +479,210 @@ def recognize_hand_ai(
                     best = zoomed
 
     return best
+
+
+def _match_template_in_strip(
+    image: np.ndarray,
+    scaled_sets: list[list[tuple[str, np.ndarray]]],
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    min_cx: float,
+    max_cx: float,
+    existing_tiles: list[DetectedTile],
+    row_mw: float,
+    row_mh: float,
+    row_bot: float,
+    base_x: int,
+    base_y: int,
+    template_threshold: float,
+) -> Optional[DetectedTile]:
+    """指定帯の中で、横中心が [min_cx, max_cx] に収まる登録画像を1枚だけ探す。"""
+    img_h, img_w = image.shape[:2]
+    cx1 = max(0, min(img_w, int(x1)))
+    cy1 = max(0, min(img_h, int(y1)))
+    cx2 = max(0, min(img_w, int(x2)))
+    cy2 = max(0, min(img_h, int(y2)))
+    if cx2 <= cx1 or cy2 <= cy1 or max_cx < min_cx:
+        return None
+    strip = image[cy1:cy2, cx1:cx2]
+    strip_h, strip_w = strip.shape[:2]
+
+    best_code: Optional[str] = None
+    best_score = -1.0
+    best_box: Optional[tuple[int, int, int, int]] = None
+    min_center_dist = row_mw * 0.72
+    max_bot_diff = row_mh * 0.55
+
+    for items in scaled_sets:
+        for code, tpl in items:
+            tpl_h, tpl_w = tpl.shape[:2]
+            if tpl_h > strip_h or tpl_w > strip_w:
+                continue
+            res = cv2.matchTemplate(strip, tpl, cv2.TM_CCOEFF_NORMED)
+            res_w = res.shape[1]
+            # 隣の牌が帯に少しはみ出して最大スコアを奪わないよう、中心座標の範囲だけに絞る
+            mx_lo = max(0, int(np.ceil(min_cx - cx1 - tpl_w / 2.0)))
+            mx_hi = min(res_w - 1, int(np.floor(max_cx - cx1 - tpl_w / 2.0)))
+            if mx_hi < mx_lo:
+                continue
+            sub_res = res[:, mx_lo : mx_hi + 1]
+            _min_v, max_v, _min_l, max_l = cv2.minMaxLoc(sub_res)
+            score = float(max_v)
+            if score < template_threshold or score <= best_score:
+                continue
+
+            mx = mx_lo + int(max_l[0])
+            my = int(max_l[1])
+            match_cx = cx1 + mx + tpl_w / 2.0
+            match_bot = cy1 + my + tpl_h
+            if abs(match_bot - row_bot) > max_bot_diff:
+                continue
+            if any(
+                abs(match_cx - ((t.x - base_x) + t.width / 2.0)) < min_center_dist
+                for t in existing_tiles
+            ):
+                continue
+
+            best_score = score
+            best_code = code
+            best_box = (base_x + cx1 + mx, base_y + cy1 + my, tpl_w, tpl_h)
+        if best_score >= template_threshold:
+            break
+
+    if best_code is None or best_box is None:
+        return None
+    bx, by, bw, bh = best_box
+    return DetectedTile(code=best_code, x=bx, y=by, width=bw, height=bh, score=best_score)
+
+
+def _recover_missing_tiles_hybrid(
+    image: np.ndarray,
+    scaled_sets: list[list[tuple[str, np.ndarray]]],
+    tiles: list[DetectedTile],
+    base_x: int,
+    base_y: int,
+    template_threshold: float,
+    side_tiles: int,
+) -> list[DetectedTile]:
+    """AIが取りこぼした手牌のすき間・両端を、登録画像テンプレートで補完する。"""
+    if not (2 <= len(tiles) < 14):
+        return tiles
+
+    result = sorted(tiles, key=lambda t: t.x)
+    row_mw = float(np.median([t.width for t in result]))
+    row_mh = float(np.median([t.height for t in result]))
+    row_top = float(np.median([t.y - base_y for t in result]))
+    row_bot = float(np.median([(t.y - base_y) + t.height for t in result]))
+    if row_mw <= 0 or row_mh <= 0:
+        return result
+
+    py_top = max(12, int(row_mh * 0.75))
+    py_bot = max(8, int(row_mh * 0.30))
+    strip_y1 = int(round(row_top - py_top))
+    strip_y2 = int(round(row_bot + py_bot))
+
+    # Pass A: 手牌の途中にできたすき間（最大2枚まで補完）
+    for _ in range(2):
+        if len(result) >= 14:
+            break
+        recovered_any = False
+        for i in range(1, len(result)):
+            prev = result[i - 1]
+            curr = result[i]
+            prev_local_x = prev.x - base_x
+            curr_local_x = curr.x - base_x
+            gap = curr_local_x - (prev_local_x + prev.width)
+            if gap < row_mw * 0.65:
+                continue
+            prev_cx = prev_local_x + prev.width / 2.0
+            curr_cx = curr_local_x + curr.width / 2.0
+            hit = _match_template_in_strip(
+                image=image,
+                scaled_sets=scaled_sets,
+                x1=int(round(prev_local_x + prev.width - row_mw * 0.25)),
+                y1=strip_y1,
+                x2=int(round(curr_local_x + row_mw * 0.25)),
+                y2=strip_y2,
+                min_cx=prev_cx + row_mw * 0.72,
+                max_cx=curr_cx - row_mw * 0.72,
+                existing_tiles=result,
+                row_mw=row_mw,
+                row_mh=row_mh,
+                row_bot=row_bot,
+                base_x=base_x,
+                base_y=base_y,
+                template_threshold=template_threshold,
+            )
+            if hit is not None:
+                result.append(hit)
+                result.sort(key=lambda t: t.x)
+                recovered_any = True
+                break
+        if not recovered_any:
+            break
+
+    # Pass B: 右端（ツモ牌など）の取りこぼし（鳴き牌が右にないときだけ）（続けて取りこぼした分も、3枚まで）
+    for _ in range(3):
+        if len(result) >= 14 or side_tiles != 0:
+            break
+        last = result[-1]
+        last_local_x = last.x - base_x
+        last_right = last_local_x + last.width
+        last_cx = last_local_x + last.width / 2.0
+        hit = _match_template_in_strip(
+            image=image,
+            scaled_sets=scaled_sets,
+            x1=int(round(last_right - row_mw * 0.20)),
+            y1=strip_y1,
+            x2=int(round(last_right + row_mw * 1.85)),
+            y2=strip_y2,
+            min_cx=last_cx + row_mw * 0.78,
+            max_cx=last_right + row_mw * 1.25,
+            existing_tiles=result,
+            row_mw=row_mw,
+            row_mh=row_mh,
+            row_bot=row_bot,
+            base_x=base_x,
+            base_y=base_y,
+            template_threshold=template_threshold,
+        )
+        if hit is None:
+            break
+        result.append(hit)
+        result.sort(key=lambda t: t.x)
+
+    # Pass C: 左端の取りこぼし（続けて取りこぼした分も、3枚まで）
+    for _ in range(3):
+        if len(result) >= 14:
+            break
+        first = result[0]
+        first_local_x = first.x - base_x
+        first_cx = first_local_x + first.width / 2.0
+        hit = _match_template_in_strip(
+            image=image,
+            scaled_sets=scaled_sets,
+            x1=int(round(first_local_x - row_mw * 1.45)),
+            y1=strip_y1,
+            x2=int(round(first_local_x + row_mw * 0.20)),
+            y2=strip_y2,
+            min_cx=first_local_x - row_mw * 0.85,
+            max_cx=first_cx - row_mw * 0.78,
+            existing_tiles=result,
+            row_mw=row_mw,
+            row_mh=row_mh,
+            row_bot=row_bot,
+            base_x=base_x,
+            base_y=base_y,
+            template_threshold=template_threshold,
+        )
+        if hit is None:
+            break
+        result.append(hit)
+        result.sort(key=lambda t: t.x)
+
+    return result
 
 
 def recognize_hand_hybrid(
@@ -573,6 +796,16 @@ def recognize_hand_hybrid(
             )
         else:
             refined_tiles.append(tile)
+
+    refined_tiles = _recover_missing_tiles_hybrid(
+        image=image,
+        scaled_sets=scaled_sets,
+        tiles=refined_tiles,
+        base_x=base_x,
+        base_y=base_y,
+        template_threshold=template_threshold,
+        side_tiles=ai_reading.side_tiles,
+    )
 
     return HandReading(
         tiles=refined_tiles,
