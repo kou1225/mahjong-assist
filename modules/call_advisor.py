@@ -148,6 +148,20 @@ def _classify_yaku_reason(
     return None
 
 
+def _tie_break_priority_34(idx_34: int) -> int:
+    """同じ向聴数・受け入れ枚数のときに、伸びにくい牌から先に切るための優先順位。"""
+    if 27 <= idx_34 <= 30:
+        return 0
+    if 31 <= idx_34 <= 33:
+        return 1
+    rank = idx_34 % 9
+    if rank in (0, 8):
+        return 2
+    if rank in (1, 7):
+        return 3
+    return 4
+
+
 def _best_discard_after_call(
     shanten_calc: Shanten,
     after_call_34: list[int],
@@ -160,7 +174,7 @@ def _best_discard_after_call(
     Returns:
         (discard_idx, shanten_after, ukeire_count)。向聴数が進まない場合は None。
     """
-    best: Optional[tuple[int, int, int, int]] = None  # (shanten, -ukeire, discard_idx, ukeire)
+    best: Optional[tuple[int, int, int, int, int]] = None  # (shanten, -ukeire, priority, discard_idx, ukeire)
 
     for d_idx in range(34):
         if after_call_34[d_idx] <= 0 or d_idx in forbidden_discards:
@@ -190,13 +204,13 @@ def _best_discard_after_call(
             if shanten_draw < shanten_after:
                 ukeire += remaining
 
-        score = (shanten_after, -ukeire, d_idx, ukeire)
+        score = (shanten_after, -ukeire, _tie_break_priority_34(d_idx), d_idx, ukeire)
         if best is None or score < best:
             best = score
 
     if best is None:
         return None
-    return (best[2], best[0], best[3])
+    return (best[3], best[0], best[4])
 
 
 def _chi_patterns(target_idx: int) -> list[tuple[tuple[int, int], set[int]]]:

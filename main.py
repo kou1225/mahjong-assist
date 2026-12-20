@@ -53,7 +53,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v4"
+APP_VERSION = "v5"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -1424,12 +1424,16 @@ class MahjongAssistApp:
 
         # 「今切るべき牌」は赤文字・太字で一番上の目立つ位置に表示する
         self.headline_label.config(fg="#d00000")
-        self.headline_text.set(f"今切るべき牌：{code_to_label(best.tile_code)}")
-        self.summary_text.set(
-            f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
+        advice_suffix = f"（{analysis.advice_headline}）" if analysis.advice_headline else ""
+        self.headline_text.set(f"今切るべき牌：{code_to_label(best.tile_code)}{advice_suffix}")
+        summary_lines = [f"今の状態：{_format_shanten(analysis.current_shanten)}"]
+        if analysis.strategy_note:
+            summary_lines.append(analysis.strategy_note)
+        summary_lines.append(
             f"切ったあと：{_format_shanten(best.shanten_after)} ／ "
             f"手が進む牌（受け入れ）：{best.ukeire_count}枚（{useful_text}）"
         )
+        self.summary_text.set("\n".join(summary_lines))
 
         detail_lines: list[str] = []
         if len(analysis.candidates) > 1:

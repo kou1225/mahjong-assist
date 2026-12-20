@@ -78,6 +78,21 @@ def main():
           and a.best_candidate.ukeire_count == 4)
     a = calculate_best_discard("1m 2m 3m 4p 5p 6p 7s 8s 9s 1z 1z 2s 3s 4s".split())
     check("上がりの形を見分ける", a.is_agari)
+    a = calculate_best_discard("2m 3m 4m 5m 6m 7m 3p 4p 5p 6p 7s 8s 9s 9s".split())
+    check("テンパイでは「切ったらリーチ！」と狙いを出す",
+          a.advice_headline == "切ったらリーチ！" and a.strategy_note.startswith("狙い："),
+          (a.advice_headline, a.strategy_note))
+    import random
+    import time
+    rnd = random.Random(1)
+    wall = [t.code for t in ALL_TILES if not t.is_red for _ in range(4)]
+    worst = 0.0
+    for _ in range(100):
+        rnd.shuffle(wall)
+        t0 = time.perf_counter()
+        calculate_best_discard(wall[:14])
+        worst = max(worst, time.perf_counter() - t0)
+    check("切る牌の計算は1回1秒以内（ランダムな手100回）", worst < 1.0, f"{worst:.2f}秒")
     a = calculate_best_discard("0m 5m 1p 2p 3p 4p 5p 6p 7s 8s 9s 1z 1z 3m".split())
     check("赤ドラを残す", a.best_candidate and a.best_candidate.tile_code == "5m")
     a = calculate_best_discard("1m 2m 3m 4p 5p 6p 7s 8s 5z 5z 9m".split())
