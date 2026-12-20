@@ -43,9 +43,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v${VER}"
-          NOTES="Windows用のexeです。ダウンロードしてダブルクリックで起動します。
-※オフライン・CPU対戦の練習専用です。オンライン対人戦では使わないでください。
-※ライセンス：GNU AGPL-3.0（ソースコードはこのGitHubリポジトリで公開されています。詳細は同梱のLICENSEおよびTHIRD_PARTY_LICENSES.mdを参照してください）。"
+          NOTES="Windows用のexeです。ダウンロードしてダブルクリックで起動します。"
+          NOTES="${NOTES}"$'\n'"※オフライン・CPU対戦の練習専用です。オンライン対人戦では使わないでください。"
+          NOTES="${NOTES}"$'\n'"※ライセンス：GNU AGPL-3.0（ソースコードはこのGitHubリポジトリにあります。詳細は同梱のLICENSEおよびTHIRD_PARTY_LICENSES.mdを参照してください）。"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "dist/MahjongAssist-v${VER}.exe" "LICENSE" "THIRD_PARTY_LICENSES.md" --clobber
           else
