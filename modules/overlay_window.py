@@ -1,14 +1,18 @@
-"""⑤ 赤い枠の重ね表示モジュール（透明・最前面・クリック透過ウィンドウ）。"""
+"""⑤ 赤い枠・鳴き案内の重ね表示モジュール（透明／半透明・最前面・クリック透過）。"""
 
 import ctypes
 from ctypes import wintypes
 import sys
 import tkinter as tk
+from typing import Optional
 
 TRANSPARENT_COLOR = "#010203"
 BORDER_COLOR = "#FF0000"
 BORDER_WIDTH = 5
 PADDING = 4
+
+BANNER_BG = "#1c2430"
+BANNER_ALPHA = 0.88
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
@@ -19,6 +23,68 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+
+
+def _get_hwnd(window: tk.Misc) -> int:
+    """Windowsのウィンドウハンドル（HWND）を64bit安全な形で取得する。"""
+    user32 = ctypes.windll.user32
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    raw_hwnd = window.winfo_id()
+    parent_hwnd = user32.GetParent(raw_hwnd)
+    return int(parent_hwnd) if parent_hwnd else int(raw_hwnd)
+
+
+def _apply_click_through(window: tk.Misc) -> None:
+    """Windowsで重ね表示ウィンドウがマウス操作を邪魔しないようにする。"""
+    if sys.platform != "win32":
+        return
+
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = _get_hwnd(window)
+
+        if hasattr(user32, "GetWindowLongPtrW") and hasattr(user32, "SetWindowLongPtrW"):
+            get_long = user32.GetWindowLongPtrW
+            set_long = user32.SetWindowLongPtrW
+            get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_long.restype = ctypes.c_ssize_t
+            set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_long.restype = ctypes.c_ssize_t
+        else:
+            get_long = user32.GetWindowLongW
+            set_long = user32.SetWindowLongW
+            get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_long.restype = ctypes.c_long
+            set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            set_long.restype = ctypes.c_long
+
+        style = get_long(hwnd, GWL_EXSTYLE)
+        set_long(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+
+        # 変更したスタイルをWindowsへ即時反映させる
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.SetWindowPos(
+            hwnd,
+            wintypes.HWND(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    except Exception:
+        # クリック透過の適用に失敗しても、表示自体は続ける
+        pass
 
 
 class RedFrameOverlay:
@@ -42,64 +108,10 @@ class RedFrameOverlay:
         self._canvas.pack(fill="both", expand=True)
 
     def _get_hwnd(self) -> int:
-        """Windowsのウィンドウハンドル（HWND）を64bit安全な形で取得する。"""
-        user32 = ctypes.windll.user32
-        user32.GetParent.argtypes = [wintypes.HWND]
-        user32.GetParent.restype = wintypes.HWND
-        raw_hwnd = self._window.winfo_id()
-        parent_hwnd = user32.GetParent(raw_hwnd)
-        return int(parent_hwnd) if parent_hwnd else int(raw_hwnd)
+        return _get_hwnd(self._window)
 
     def _apply_click_through(self) -> None:
-        """Windowsで赤い枠のウィンドウがマウス操作を邪魔しないようにする。"""
-        if sys.platform != "win32":
-            return
-
-        try:
-            user32 = ctypes.windll.user32
-            hwnd = self._get_hwnd()
-
-            if hasattr(user32, "GetWindowLongPtrW") and hasattr(user32, "SetWindowLongPtrW"):
-                get_long = user32.GetWindowLongPtrW
-                set_long = user32.SetWindowLongPtrW
-                get_long.argtypes = [wintypes.HWND, ctypes.c_int]
-                get_long.restype = ctypes.c_ssize_t
-                set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-                set_long.restype = ctypes.c_ssize_t
-            else:
-                get_long = user32.GetWindowLongW
-                set_long = user32.SetWindowLongW
-                get_long.argtypes = [wintypes.HWND, ctypes.c_int]
-                get_long.restype = ctypes.c_long
-                set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
-                set_long.restype = ctypes.c_long
-
-            style = get_long(hwnd, GWL_EXSTYLE)
-            set_long(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT)
-
-            # 変更したスタイルをWindowsへ即時反映させる
-            user32.SetWindowPos.argtypes = [
-                wintypes.HWND,
-                wintypes.HWND,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_uint,
-            ]
-            user32.SetWindowPos.restype = wintypes.BOOL
-            user32.SetWindowPos(
-                hwnd,
-                wintypes.HWND(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
-        except Exception:
-            # クリック透過の適用に失敗しても、枠の表示自体は続ける
-            pass
+        _apply_click_through(self._window)
 
     def show_rect(self, x: int, y: int, width: int, height: int) -> None:
         """指定した画面座標のまわりに赤い枠を表示する。"""
@@ -134,6 +146,132 @@ class RedFrameOverlay:
 
     def destroy(self) -> None:
         """透明ウィンドウを安全に閉じる。"""
+        try:
+            self._window.destroy()
+        except tk.TclError:
+            pass
+
+
+class CallBannerOverlay:
+    """鳴きの目安を邪魔にならない場所へ半透明・クリック透過で重ね表示する小ラベル。"""
+
+    def __init__(self, parent: tk.Misc) -> None:
+        self._window = tk.Toplevel(parent)
+        self._window.withdraw()
+        self._window.overrideredirect(True)
+        self._window.attributes("-topmost", True)
+        self._window.configure(bg=BANNER_BG)
+        if sys.platform == "win32":
+            self._window.attributes("-alpha", BANNER_ALPHA)
+
+        self._border = tk.Frame(self._window, bg="#3584e4", padx=2, pady=2)
+        self._border.pack(fill="both", expand=True)
+
+        self._inner = tk.Frame(self._border, bg=BANNER_BG, padx=10, pady=5)
+        self._inner.pack(fill="both", expand=True)
+
+        self._title_label = tk.Label(
+            self._inner,
+            text="",
+            bg=BANNER_BG,
+            fg="#ffffff",
+            font=("Meiryo UI", 11, "bold"),
+            anchor="w",
+            justify="left",
+        )
+        self._title_label.pack(fill="x")
+
+        self._sub_label = tk.Label(
+            self._inner,
+            text="",
+            bg=BANNER_BG,
+            fg="#d8e2ee",
+            font=("Meiryo UI", 9),
+            anchor="w",
+            justify="left",
+        )
+        self._last_rect: Optional[tuple[int, int, int, int]] = None
+
+    def _get_hwnd(self) -> int:
+        return _get_hwnd(self._window)
+
+    def _apply_click_through(self) -> None:
+        _apply_click_through(self._window)
+
+    def is_visible(self) -> bool:
+        try:
+            return self._window.state() != "withdrawn"
+        except tk.TclError:
+            return False
+
+    def show_message(
+        self,
+        title: str,
+        subtitle: str,
+        accent_color: str,
+        anchor_x: int,
+        anchor_y: int,
+        place_above: bool = True,
+        min_x: int = 8,
+        min_y: int = 8,
+        emphasized: bool = False,
+    ) -> tuple[int, int, int, int]:
+        """半透明の小ラベルを表示して、実際の表示位置 (x, y, width, height) を返す。"""
+        if emphasized:
+            self._border.configure(bg=accent_color, padx=4, pady=4)
+            self._inner.configure(padx=14, pady=8)
+            self._title_label.configure(font=("Meiryo UI", 15, "bold"))
+            self._sub_label.configure(font=("Meiryo UI", 10))
+            if sys.platform == "win32":
+                self._window.attributes("-alpha", 0.95)
+        else:
+            self._border.configure(bg=accent_color, padx=2, pady=2)
+            self._inner.configure(padx=10, pady=5)
+            self._title_label.configure(font=("Meiryo UI", 11, "bold"))
+            self._sub_label.configure(font=("Meiryo UI", 9))
+            if sys.platform == "win32":
+                self._window.attributes("-alpha", BANNER_ALPHA)
+
+        self._title_label.configure(text=title)
+        if subtitle:
+            self._sub_label.configure(text=subtitle)
+            if not self._sub_label.winfo_manager():
+                self._sub_label.pack(fill="x", pady=(2, 0))
+        else:
+            if self._sub_label.winfo_manager():
+                self._sub_label.pack_forget()
+
+        self._window.update_idletasks()
+        win_w = max(1, self._window.winfo_reqwidth())
+        win_h = max(1, self._window.winfo_reqheight())
+
+        if place_above:
+            win_x = int(anchor_x)
+            win_y = int(anchor_y) - win_h - 14
+            # 画面上端からはみ出すときは画面左上へ寄せる
+            if win_y < min_y:
+                win_x = min_x + 8
+                win_y = min_y + 8
+        else:
+            win_x = int(anchor_x)
+            win_y = int(anchor_y)
+
+        self._window.geometry(f"{win_w}x{win_h}{win_x:+d}{win_y:+d}")
+        self._window.deiconify()
+        self._window.update_idletasks()
+        self._apply_click_through()
+        self._window.lift()
+
+        self._last_rect = (win_x, win_y, win_w, win_h)
+        return self._last_rect
+
+    def hide(self) -> None:
+        """案内ラベルを隠す。"""
+        self._last_rect = None
+        self._window.withdraw()
+
+    def destroy(self) -> None:
+        """案内ウィンドウを安全に閉じる。"""
         try:
             self._window.destroy()
         except tk.TclError:

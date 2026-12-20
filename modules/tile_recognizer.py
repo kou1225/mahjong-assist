@@ -232,8 +232,15 @@ def _find_all(
     return _apply_nms(candidates)
 
 
-def _group_rows(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
-    """同じ高さ・同じ大きさで並んだ牌ごとの列に分ける。"""
+def _group_rows(
+    tiles: list[DetectedTile],
+    size_low: float = 0.85,
+    size_high: float = 1.18,
+) -> list[list[DetectedTile]]:
+    """同じ高さ・同じ大きさで並んだ牌ごとの列に分ける。
+
+    size_low / size_high は「同じ大きさ」とみなす高さの比の範囲。
+    """
     rows: list[list[DetectedTile]] = []
     for tile in sorted(tiles, key=lambda t: t.y + t.height / 2):
         center = tile.y + tile.height / 2
@@ -241,7 +248,7 @@ def _group_rows(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
             ref = row[0]
             row_center = sum(t.y + t.height / 2 for t in row) / len(row)
             same_line = abs(center - row_center) <= ref.height * 0.35
-            same_size = 0.85 <= tile.height / max(1, ref.height) <= 1.18
+            same_size = size_low <= tile.height / max(1, ref.height) <= size_high
             if same_line and same_size:
                 row.append(tile)
                 break
@@ -280,7 +287,11 @@ def _split_hand_and_side(row: list[DetectedTile]) -> tuple[list[DetectedTile], i
     return hand, side
 
 
-def _pick_hand_row(tiles: list[DetectedTile]) -> tuple[list[DetectedTile], int, int]:
+def _pick_hand_row(
+    tiles: list[DetectedTile],
+    size_low: float = 0.85,
+    size_high: float = 1.18,
+) -> tuple[list[DetectedTile], int, int]:
     """見つけた牌から手牌の列を選ぶ。（手牌, 外した横の牌の数, 列以外の牌の数）
 
     手牌はふつう、画面でいちばん大きく、いちばん下に並んでいる。
@@ -288,10 +299,10 @@ def _pick_hand_row(tiles: list[DetectedTile]) -> tuple[list[DetectedTile], int, 
     """
     if not tiles:
         return [], 0, 0
-    rows = _group_rows(tiles)
+    rows = _group_rows(tiles, size_low, size_high)
     rows_2 = [r for r in rows if len(r) >= 2] or rows
     biggest = max(r[0].height for r in rows_2)
-    big_rows = [r for r in rows_2 if r[0].height >= biggest * 0.9]
+    big_rows = [r for r in rows_2 if r[0].height >= biggest * size_low]
     best_row = max(big_rows, key=lambda r: r[0].y)
     hand, side = _split_hand_and_side(best_row)
     others = len(tiles) - len(best_row)

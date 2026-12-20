@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           VER=$(cat VERSION | tr -d '\r\n')
-          pyinstaller --noconfirm --onefile --windowed --name "MahjongAssist-v${VER}" main.py
+          pyinstaller --noconfirm --onefile --windowed --icon "assets/app_icon.ico" --add-data "assets;assets" --add-data "models;models" --name "MahjongAssist-v${VER}" main.py
           echo "VER=${VER}" >> $GITHUB_ENV
 
       - name: Releasesに置く

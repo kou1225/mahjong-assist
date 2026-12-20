@@ -6,24 +6,68 @@ from pathlib import Path
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 from typing import Optional
 
+import numpy as np
+
+from modules.ai_recognizer import DEFAULT_MODEL_NAME, recognize_hand_ai, resolve_model_path
+from modules.call_advisor import (
+    CALL_BUTTON_ITEMS,
+    CALL_HAND_COUNTS,
+    CallAnalysis,
+    CallButtonsDetected,
+    CallOption,
+    analyze_calls,
+    detect_call_buttons,
+    has_registered_call_buttons,
+)
 from modules.discard_calculator import DiscardAnalysis, calculate_best_discard
-from modules.overlay_window import RedFrameOverlay
-from modules.screen_capture import capture_primary_screen
+from modules.game_profiles import DEFAULT_PROFILE_ID, GameProfile, GameProfileStore
+from modules.overlay_window import PADDING as OVERLAY_PADDING, CallBannerOverlay, RedFrameOverlay
+from modules.region_selector_ui import (
+    RegionSelectorWindow,
+    load_scan_region,
+    save_scan_region,
+)
+from modules.screen_capture import CapturedScreen, capture_primary_screen
 from modules.tile_recognizer import HandReading, recognize_hand
 from modules.tile_register_ui import TileRegisterWindow
 from tiles import ALL_TILES, TILE_BY_LABEL, code_to_label, index_34_to_label
 
 EXCLUDE_LABEL = "（除外する）"
+MODE_AI = "ai"
+MODE_TEMPLATE = "template"
+
+AUTO_SCAN_INTERVAL_MS = 1500
+CALL_BUTTON_CHECK_INTERVAL_MS = 500
+PIXEL_DIFF_THRESHOLD = 15
+FRAME_CHANGE_RATIO_THRESHOLD = 0.002  # 0.2%以上のピクセルが変わったら再読み取りする
+
 if getattr(sys, "frozen", False):
-    # exeにしたときは、exeと同じ場所の data フォルダに牌の画像を保存する
+    # exeにしたときは、exeと同じ場所の data フォルダに牌の画像・範囲設定を保存する
     BASE_DIR = Path(sys.executable).resolve().parent
 else:
     BASE_DIR = Path(__file__).resolve().parent
+
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
-APP_VERSION = "v2"
+SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
+APP_VERSION = "v3"
+ICON_FILENAME = "app_icon.ico"
+
+
+def resolve_icon_path() -> Optional[Path]:
+    """アプリアイコン（.ico）の場所を探す（PyInstallerのexe実行にも対応）。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / ICON_FILENAME)
+    candidates.append(BASE_DIR / "assets" / ICON_FILENAME)
+    candidates.append(Path(__file__).resolve().parent / "assets" / ICON_FILENAME)
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -55,156 +99,672 @@ def _format_shanten(shanten: int) -> str:
     return f"{shanten}向聴（テンパイまであと{shanten}枚）"
 
 
+def _compute_region_diff(
+    prev_bgr: np.ndarray,
+    curr_bgr: np.ndarray,
+    search_region: Optional[tuple[int, int, int, int]],
+    mask_abs_rect: Optional[tuple[int, int, int, int]],
+    offset_x: int,
+    offset_y: int,
+) -> float:
+    """前回と今回で「大きく変わったピクセルの割合（0.0〜1.0、赤枠領域は除外）」を返す。
+
+    手牌14枚のうち1枚だけ変わった場合でも平均輝度差は小さいため、
+    変化したピクセルの割合で判定する。
+    """
+    if prev_bgr.shape != curr_bgr.shape:
+        return 1.0
+
+    h, w = curr_bgr.shape[:2]
+    if search_region is not None:
+        rx, ry, rw, rh = search_region
+        x0, y0 = max(0, rx), max(0, ry)
+        x1, y1 = min(w, rx + rw), min(h, ry + rh)
+        if x1 <= x0 or y1 <= y0:
+            return 1.0
+    else:
+        x0, y0, x1, y1 = 0, 0, w, h
+
+    # 計算量を減らすため間引きして比較する
+    step = 4 if (x1 - x0) * (y1 - y0) > 200_000 else 2
+    p = prev_bgr[y0:y1:step, x0:x1:step].astype(np.int16)
+    c = curr_bgr[y0:y1:step, x0:x1:step].astype(np.int16)
+    diff = np.abs(c - p).mean(axis=2)
+    changed = diff >= PIXEL_DIFF_THRESHOLD
+
+    if mask_abs_rect is not None:
+        mx, my, mw, mh = mask_abs_rect
+        pad = OVERLAY_PADDING + 8
+        lx0 = mx - offset_x - pad - x0
+        ly0 = my - offset_y - pad - y0
+        lx1 = mx - offset_x + mw + pad - x0
+        ly1 = my - offset_y + mh + pad - y0
+        sx0 = max(0, lx0 // step)
+        sy0 = max(0, ly0 // step)
+        sx1 = min(diff.shape[1], (lx1 + step - 1) // step)
+        sy1 = min(diff.shape[0], (ly1 + step - 1) // step)
+        if sx1 > sx0 and sy1 > sy0:
+            keep = np.ones(diff.shape, dtype=bool)
+            keep[sy0:sy1, sx0:sx1] = False
+            if np.any(keep):
+                return float(changed[keep].mean())
+
+    return float(changed.mean())
+
+
 class MahjongAssistApp:
-    """メインウィンドウと5つの処理モジュールをつなぐクラス。"""
+    """メインウィンドウと各処理モジュールをつなぐクラス。"""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"麻雀アシスト（オフライン練習用） {APP_VERSION}")
+        self.root.geometry("760x540")
+        self.root.minsize(460, 320)
         self.root.resizable(True, True)
+        icon_path = resolve_icon_path()
+        if icon_path is not None:
+            try:
+                self.root.iconbitmap(default=str(icon_path))
+            except tk.TclError:
+                pass
 
         self.overlay = RedFrameOverlay(root)
+        self.call_banner = CallBannerOverlay(root)
         self.register_window: Optional[TileRegisterWindow] = None
+        self.region_window: Optional[RegionSelectorWindow] = None
         self.slots: list[HandSlot] = []
         self._reading_notes: list[str] = []
         self._register_was_shown = False
+        self._region_was_shown = False
         self._tile_choices = [EXCLUDE_LABEL] + [tile.label for tile in ALL_TILES]
+        self._slot_columns = 7
+        self._slot_width_px: Optional[int] = None
+
+        self.profile_store = GameProfileStore(
+            BASE_DIR / "data",
+            default_templates_dir=TEMPLATES_DIR,
+            default_region_path=SCAN_REGION_PATH,
+        )
+        self.current_profile: GameProfile = self.profile_store.get_current()
+        self.templates_dir: Path = self.current_profile.templates_dir
+        self.scan_region_path: Path = self.current_profile.scan_region_path
+
+        self.mode_var = tk.StringVar(value=MODE_AI)
+        self.auto_scan_var = tk.BooleanVar(value=False)
+        self.game_var = tk.StringVar(value=self.current_profile.name)
+        self.scan_region: Optional[tuple[int, int, int, int]] = load_scan_region(self.scan_region_path)
+        self.model_path: Optional[Path] = resolve_model_path(BASE_DIR, DEFAULT_MODEL_NAME)
+
+        self._is_reading = False
+        self._auto_job_id: Optional[str] = None
+        self._last_frame_bgr: Optional[np.ndarray] = None
+        self._last_overlay_rect: Optional[tuple[int, int, int, int]] = None
+        self._last_screen_offset: tuple[int, int] = (0, 0)
+        self._last_call_analysis: Optional[CallAnalysis] = None
+        self._last_call_rects: list[Optional[tuple[int, int, int, int]]] = []
+        self._last_call_buttons: CallButtonsDetected = CallButtonsDetected()
 
         self._build_ui()
-        self._update_template_count()
+        self._update_status_line()
+        self._on_mode_changed(silent_if_has_result=True)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self) -> None:
+        # 上部固定：注意書き＋「今切るべき牌」（小さい画面でも必ず見える位置）
         warning = tk.Label(
             self.root,
             text="※ オフライン・CPU対戦の練習専用です。オンライン対人戦では使わないでください。",
             fg="#c01c28",
             anchor="w",
-            padx=12,
-            pady=8,
+            padx=10,
+            pady=4,
+            font=("Meiryo UI", 9),
         )
         warning.pack(fill="x")
 
-        info_row = tk.Frame(self.root, padx=12, pady=2)
-        info_row.pack(fill="x")
-        self.template_count_label = tk.Label(info_row, text="", anchor="w")
-        self.template_count_label.pack(side="left")
+        headline_frame = tk.LabelFrame(self.root, text="今のおすすめ", padx=10, pady=6)
+        headline_frame.pack(fill="x", padx=10, pady=(0, 6))
 
-        btn_row = tk.Frame(self.root, padx=12, pady=8)
-        btn_row.pack(fill="x")
+        self.headline_text = tk.StringVar(value="まだ読み取っていません")
+        self.headline_label = tk.Label(
+            headline_frame,
+            textvariable=self.headline_text,
+            fg="#1f2328",
+            font=("Meiryo UI", 14, "bold"),
+            anchor="w",
+            justify="left",
+        )
+        self.headline_label.pack(fill="x")
+
+        self.summary_text = tk.StringVar(value="")
+        self.summary_label = tk.Label(
+            headline_frame,
+            textvariable=self.summary_text,
+            fg="#333333",
+            font=("Meiryo UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=700,
+        )
+        self.summary_label.pack(fill="x", pady=(2, 0))
+
+        # 下部：縦スクロール対応エリア（小さい画面でも中身が切れない）
+        scroll_outer = tk.Frame(self.root)
+        scroll_outer.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        self._scroll_canvas = tk.Canvas(scroll_outer, highlightthickness=0, bd=0)
+        scrollbar = ttk.Scrollbar(scroll_outer, orient="vertical", command=self._scroll_canvas.yview)
+        self._scroll_canvas.configure(yscrollcommand=scrollbar.set)
+
+        scrollbar.pack(side="right", fill="y")
+        self._scroll_canvas.pack(side="left", fill="both", expand=True)
+
+        self._content = tk.Frame(self._scroll_canvas)
+        self._content_win_id = self._scroll_canvas.create_window((0, 0), window=self._content, anchor="nw")
+
+        self._content.bind("<Configure>", self._on_content_configure)
+        self._scroll_canvas.bind("<Configure>", self._on_canvas_configure)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        # ゲームごとの切りかえ（牌画像・鳴きボタン・読み取り範囲をゲーム別に保存）
+        game_frame = tk.Frame(self._content, pady=2)
+        game_frame.pack(fill="x", pady=(0, 4))
+
+        tk.Label(game_frame, text="ゲーム：", font=("Meiryo UI", 9)).pack(side="left")
+        self.game_combo = ttk.Combobox(
+            game_frame,
+            textvariable=self.game_var,
+            state="readonly",
+            width=20,
+        )
+        self.game_combo.pack(side="left", padx=(0, 6))
+        self.game_combo.bind("<<ComboboxSelected>>", self._on_game_selected)
 
         tk.Button(
-            btn_row,
-            text="牌の画像を登録する",
-            command=self._open_register_window,
-            padx=10,
-            pady=6,
-        ).pack(side="left", padx=(0, 8))
+            game_frame,
+            text="追加",
+            command=self._add_game_profile,
+            padx=8,
+            pady=2,
+        ).pack(side="left", padx=(0, 4))
+
+        tk.Button(
+            game_frame,
+            text="削除",
+            command=self._delete_game_profile,
+            padx=8,
+            pady=2,
+        ).pack(side="left")
+        self._refresh_game_combo()
+
+        # 読み取り方切りかえ＋自動読み込み
+        mode_frame = tk.LabelFrame(self._content, text="読み取り方", padx=8, pady=5)
+        mode_frame.pack(fill="x", pady=(0, 6))
+
+        mode_row = tk.Frame(mode_frame)
+        mode_row.pack(fill="x")
+
+        tk.Radiobutton(
+            mode_row,
+            text="AIで読む（登録なし）",
+            variable=self.mode_var,
+            value=MODE_AI,
+            command=self._on_mode_changed,
+        ).pack(side="left", padx=(0, 12))
+
+        tk.Radiobutton(
+            mode_row,
+            text="登録した画像で読む",
+            variable=self.mode_var,
+            value=MODE_TEMPLATE,
+            command=self._on_mode_changed,
+        ).pack(side="left", padx=(0, 16))
+
+        self.auto_check = tk.Checkbutton(
+            mode_row,
+            text="自動で読み込む（約1.5秒ごと）",
+            variable=self.auto_scan_var,
+            command=self._on_toggle_auto_scan,
+        )
+        self.auto_check.pack(side="left")
+
+        self.status_info_label = tk.Label(self._content, text="", anchor="w", fg="#4a4a4a", font=("Meiryo UI", 9))
+        self.status_info_label.pack(fill="x", pady=(0, 4))
+
+        # 操作ボタン行
+        btn_row = tk.Frame(self._content, pady=2)
+        btn_row.pack(fill="x", pady=(0, 6))
 
         self.scan_btn = tk.Button(
             btn_row,
             text="画面を読み取って計算する",
             command=self._start_scan_and_calculate,
-            padx=10,
-            pady=6,
+            padx=8,
+            pady=5,
         )
-        self.scan_btn.pack(side="left", padx=(0, 8))
+        self.scan_btn.pack(side="left", padx=(0, 6), pady=2)
 
         tk.Button(
             btn_row,
-            text="赤い枠を消す",
-            command=self.overlay.hide,
-            padx=10,
-            pady=6,
-        ).pack(side="left")
+            text="赤い枠・案内を消す",
+            command=self._hide_overlay,
+            padx=8,
+            pady=5,
+        ).pack(side="left", padx=(0, 6), pady=2)
+
+        tk.Button(
+            btn_row,
+            text="読み取り範囲を設定",
+            command=self._open_region_window,
+            padx=8,
+            pady=5,
+        ).pack(side="left", padx=(0, 6), pady=2)
+
+        tk.Button(
+            btn_row,
+            text="牌の画像を登録する",
+            command=self._open_register_window,
+            padx=8,
+            pady=5,
+        ).pack(side="left", pady=2)
 
         # 手動修正エリア
         hand_frame = tk.LabelFrame(
-            self.root,
+            self._content,
             text="読み取った手牌（間違っていたら一覧から直せます）",
-            padx=10,
-            pady=8,
+            padx=6,
+            pady=6,
         )
-        hand_frame.pack(fill="x", padx=12, pady=(0, 8))
+        hand_frame.pack(fill="x", pady=(0, 6))
 
         self.slots_container = tk.Frame(hand_frame)
         self.slots_container.pack(fill="x")
         self._render_slots()
 
-        hand_btn_row = tk.Frame(hand_frame, pady=6)
+        hand_btn_row = tk.Frame(hand_frame, pady=4)
         hand_btn_row.pack(fill="x")
 
         tk.Button(
             hand_btn_row,
             text="牌を1枚追加する",
             command=self._add_empty_slot,
-            padx=10,
-            pady=4,
-        ).pack(side="left", padx=(0, 8))
+            padx=8,
+            pady=3,
+        ).pack(side="left", padx=(0, 6))
 
         tk.Button(
             hand_btn_row,
             text="直した手牌で再計算する",
             command=self._recalculate_from_slots,
-            padx=10,
-            pady=4,
+            padx=8,
+            pady=3,
         ).pack(side="left")
 
-        # 計算結果エリア
-        result_frame = tk.LabelFrame(self.root, text="計算結果", padx=12, pady=10)
-        result_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        # 詳細エリア（その他の候補・お知らせ）
+        result_frame = tk.LabelFrame(self._content, text="計算結果の詳細（ほかの候補・お知らせ）", padx=8, pady=6)
+        result_frame.pack(fill="both", expand=True, pady=(0, 4))
 
-        self.result_text = tk.StringVar(
-            value="① 先に「牌の画像を登録する」で牌を登録し、\n② 練習用ゲーム画面を開いた状態で「画面を読み取って計算する」を押してください。"
-        )
-        result_label = tk.Label(
+        self.detail_text = tk.StringVar(value="")
+        self.detail_label = tk.Label(
             result_frame,
-            textvariable=self.result_text,
+            textvariable=self.detail_text,
             justify="left",
             anchor="nw",
-            wraplength=760,
+            wraplength=700,
+            font=("Meiryo UI", 9),
         )
-        result_label.pack(fill="x")
+        self.detail_label.pack(fill="x")
 
-    def _update_template_count(self) -> None:
+    def _on_content_configure(self, _event: tk.Event) -> None:
+        self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event: tk.Event) -> None:
+        width = max(1, event.width)
+        self._scroll_canvas.itemconfigure(self._content_win_id, width=width)
+        wrap = max(280, width - 36)
+        self.summary_label.config(wraplength=wrap)
+        self.detail_label.config(wraplength=wrap)
+
+        # 画面の幅に合わせて、手牌の一覧を何列で並べるか決め直す（右端が切れないように）
+        columns = self._columns_for_width(width)
+        if columns != self._slot_columns:
+            self._slot_columns = columns
+            self._render_slots()
+
+    def _columns_for_width(self, width: int) -> int:
+        if self._slot_width_px is None:
+            probe = ttk.Combobox(self.slots_container, width=12)
+            self._slot_width_px = probe.winfo_reqwidth() + 4
+            probe.destroy()
+        available = width - 40  # 枠線・余白・スクロールバーの分
+        return max(2, min(7, available // max(1, self._slot_width_px)))
+
+    def _on_mousewheel(self, event: tk.Event) -> None:
+        # 子ウィンドウやドロップダウン以外のときだけメイン画面をスクロールする
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+            if widget is None:
+                return
+            if widget.winfo_toplevel() is not self.root:
+                return
+            if isinstance(widget, ttk.Combobox):
+                return
+            delta = int(-1 * (event.delta / 120)) if event.delta else 0
+            if delta != 0:
+                self._scroll_canvas.yview_scroll(delta, "units")
+        except tk.TclError:
+            pass
+
+    def _hide_overlay(self) -> None:
+        self._last_overlay_rect = None
+        self.overlay.hide()
+        self.call_banner.hide()
+
+    def _refresh_game_combo(self) -> None:
+        profiles = self.profile_store.list_profiles()
+        self.game_combo.configure(values=[p.name for p in profiles])
+        self.game_var.set(self.current_profile.name)
+
+    def _close_sub_windows(self) -> None:
+        for attr in ("register_window", "region_window"):
+            win = getattr(self, attr, None)
+            if win is not None:
+                try:
+                    if win.winfo_exists():
+                        win.destroy()
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+
+    def _apply_profile(self, profile: GameProfile) -> None:
+        self._hide_overlay()
+        self._close_sub_windows()
+        self.current_profile = profile
+        self.templates_dir = profile.templates_dir
+        self.scan_region_path = profile.scan_region_path
+        self.scan_region = load_scan_region(self.scan_region_path)
+        self._last_frame_bgr = None
+        self._last_call_analysis = None
+        self._last_call_rects = []
+        self._last_call_buttons = CallButtonsDetected()
+        self._refresh_game_combo()
+        self._update_status_line()
+        self._on_mode_changed(silent_if_has_result=True)
+
+    def _on_game_selected(self, _event: Optional[tk.Event] = None) -> None:
+        idx = self.game_combo.current()
+        profiles = self.profile_store.list_profiles()
+        if not (0 <= idx < len(profiles)):
+            return
+        selected = profiles[idx]
+        if selected.id == self.current_profile.id:
+            return
+        try:
+            switched = self.profile_store.select_profile(selected.id)
+        except Exception as exc:
+            messagebox.showerror("切り替えエラー", f"ゲームの切り替えに失敗しました：\n{exc}", parent=self.root)
+            self._refresh_game_combo()
+            return
+        self._apply_profile(switched)
+
+    def _add_game_profile(self) -> None:
+        name = simpledialog.askstring(
+            "ゲームを追加する",
+            "追加する練習用ゲームの名前を入力してください：",
+            parent=self.root,
+        )
+        if name is None:
+            return
+        try:
+            profile = self.profile_store.add_profile(name)
+        except ValueError as exc:
+            messagebox.showwarning("追加できません", str(exc), parent=self.root)
+            return
+        except OSError as exc:
+            messagebox.showerror("保存エラー", f"ゲームの保存に失敗しました：\n{exc}", parent=self.root)
+            return
+        self._apply_profile(profile)
+
+    def _delete_game_profile(self) -> None:
+        if self.current_profile.id == DEFAULT_PROFILE_ID:
+            messagebox.showinfo(
+                "削除できません",
+                f"「{self.current_profile.name}」は消せません。\n追加したゲームだけ削除できます。",
+                parent=self.root,
+            )
+            return
+        ok = messagebox.askyesno(
+            "ゲームを削除する確認",
+            f"「{self.current_profile.name}」の登録画像・鳴きボタン・読み取り範囲をすべて消しますか？",
+            parent=self.root,
+        )
+        if not ok:
+            return
+        try:
+            fallback = self.profile_store.delete_profile(self.current_profile.id)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("削除エラー", f"ゲームの削除に失敗しました：\n{exc}", parent=self.root)
+            return
+        self._apply_profile(fallback)
+
+    def _has_tile_templates(self) -> bool:
+        return self.templates_dir.exists() and any(
+            (self.templates_dir / f"{tile.code}.png").is_file() for tile in ALL_TILES
+        )
+
+    def _update_status_line(self) -> None:
         count = 0
-        if TEMPLATES_DIR.exists():
-            count = sum(1 for tile in ALL_TILES if (TEMPLATES_DIR / f"{tile.code}.png").exists())
-        self.template_count_label.config(text=f"登録済みの牌：{count} / {len(ALL_TILES)} 種類")
+        btn_count = 0
+        if self.templates_dir.exists():
+            count = sum(1 for tile in ALL_TILES if (self.templates_dir / f"{tile.code}.png").exists())
+            btn_count = sum(1 for code, _label in CALL_BUTTON_ITEMS if (self.templates_dir / f"{code}.png").exists())
+        if self.scan_region is None:
+            region_txt = "画面全体"
+        else:
+            _x, _y, w, h = self.scan_region
+            region_txt = f"指定範囲（{w}×{h}px）"
+        model_txt = "あり" if self.model_path is not None else "見つかりません"
+        self.status_info_label.config(
+            text=(
+                f"AIモデル：{model_txt} ／ 登録牌：{count}/{len(ALL_TILES)} ／ "
+                f"鳴きボタン：{btn_count}/{len(CALL_BUTTON_ITEMS)} ／ 範囲：{region_txt}"
+            )
+        )
+
+    def _on_mode_changed(self, silent_if_has_result: bool = False) -> None:
+        if silent_if_has_result and self.slots:
+            return
+        if self.mode_var.get() == MODE_AI:
+            if self.model_path is None:
+                self.headline_label.config(fg="#c01c28")
+                self.headline_text.set("AIモデルが見つかりません")
+                self.summary_text.set("models フォルダに ONNX モデルを置くか、「登録した画像で読む」を選んでください。")
+            else:
+                self.headline_label.config(fg="#1f2328")
+                self.headline_text.set("AIで読む（登録なし）を選んでいます")
+                self.summary_text.set(
+                    "練習用ゲーム画面を開いて「画面を読み取って計算する」を押してください。"
+                    "（手牌の範囲を設定すると精度が上がります）"
+                )
+        else:
+            has_templates = self._has_tile_templates()
+            self.headline_label.config(fg="#1f2328")
+            self.headline_text.set("登録した画像で読むを選んでいます")
+            if has_templates:
+                self.summary_text.set("練習用ゲーム画面を開いて「画面を読み取って計算する」を押してください。")
+            else:
+                self.summary_text.set("まだ牌の画像が登録されていません。「牌の画像を登録する」から登録してください。")
+
+    def _on_toggle_auto_scan(self) -> None:
+        if self.auto_scan_var.get():
+            if not self._check_ready_for_scan(show_dialog=True):
+                self.auto_scan_var.set(False)
+                return
+            self._last_frame_bgr = None
+            self._schedule_auto_scan(delay_ms=300)
+        else:
+            self._cancel_auto_scan()
+
+    def _schedule_auto_scan(self, delay_ms: int = AUTO_SCAN_INTERVAL_MS) -> None:
+        self._cancel_auto_scan()
+        if self.auto_scan_var.get() and self.root.winfo_exists():
+            self._auto_job_id = self.root.after(delay_ms, self._auto_scan_tick)
+
+    def _cancel_auto_scan(self) -> None:
+        if self._auto_job_id is not None:
+            try:
+                self.root.after_cancel(self._auto_job_id)
+            except tk.TclError:
+                pass
+            self._auto_job_id = None
+
+    def _next_auto_interval_ms(self) -> int:
+        if self._last_call_analysis is not None and has_registered_call_buttons(self.templates_dir):
+            return CALL_BUTTON_CHECK_INTERVAL_MS
+        return AUTO_SCAN_INTERVAL_MS
+
+    def _auto_scan_tick(self) -> None:
+        self._auto_job_id = None
+        if not self.auto_scan_var.get() or not self.root.winfo_exists():
+            return
+        # サブ画面を開いている間や読み取り実行中は休止して干渉しない
+        if self._is_reading or self._sub_window_shown(self.register_window) or self._sub_window_shown(self.region_window):
+            self._schedule_auto_scan(self._next_auto_interval_ms())
+            return
+        if not self._check_ready_for_scan(show_dialog=False):
+            self.auto_scan_var.set(False)
+            return
+
+        try:
+            peek = capture_primary_screen()
+        except Exception:
+            self._schedule_auto_scan(self._next_auto_interval_ms())
+            return
+
+        if self._last_frame_bgr is not None:
+            diff = _compute_region_diff(
+                self._last_frame_bgr,
+                peek.image_bgr,
+                self.scan_region,
+                self._last_overlay_rect,
+                peek.offset_x,
+                peek.offset_y,
+            )
+            if diff < FRAME_CHANGE_RATIO_THRESHOLD:
+                # 手牌に変化がない間も、鳴きボタンの出現／消滅だけはすぐ反映する
+                if self._last_call_analysis is not None and has_registered_call_buttons(self.templates_dir):
+                    buttons = detect_call_buttons(peek, self.templates_dir)
+                    if buttons != self._last_call_buttons:
+                        self._last_call_buttons = buttons
+                        self._update_call_banner(
+                            self._last_call_analysis,
+                            self._last_call_rects,
+                            buttons,
+                        )
+                self._schedule_auto_scan(self._next_auto_interval_ms())
+                return
+
+        # 画面に変化があったときだけ、重ね表示を一瞬消してクリーンに撮り直して読み取る
+        had_overlay = self._last_overlay_rect is not None or self.call_banner.is_visible()
+        if had_overlay:
+            self.overlay.hide()
+            self.call_banner.hide()
+            self.root.after(120, self._run_auto_capture_and_read)
+        else:
+            self._start_background_reading(peek)
+
+    def _run_auto_capture_and_read(self) -> None:
+        if not self.auto_scan_var.get() or not self.root.winfo_exists():
+            return
+        try:
+            captured = capture_primary_screen()
+        except Exception:
+            self._schedule_auto_scan()
+            return
+        self._start_background_reading(captured)
+
+    def _check_ready_for_scan(self, show_dialog: bool) -> bool:
+        if self.mode_var.get() == MODE_AI:
+            self.model_path = resolve_model_path(BASE_DIR, DEFAULT_MODEL_NAME)
+            if self.model_path is None:
+                if show_dialog:
+                    messagebox.showwarning(
+                        "AIモデルが見つかりません",
+                        f"models\\{DEFAULT_MODEL_NAME} が見つかりませんでした。\n"
+                        "モデルを置くか、「登録した画像で読む」に切り替えてください。",
+                        parent=self.root,
+                    )
+                return False
+            return True
+
+        has_templates = self._has_tile_templates()
+        if not has_templates:
+            if show_dialog:
+                messagebox.showwarning(
+                    "牌の画像がまだありません",
+                    "「登録した画像で読む」を使うには、先に「牌の画像を登録する」から牌の画像を登録してください。",
+                    parent=self.root,
+                )
+            return False
+        return True
 
     def _open_register_window(self) -> None:
-        self.overlay.hide()
+        self._hide_overlay()
         if self.register_window is not None and self.register_window.winfo_exists():
             self.register_window.lift()
             self.register_window.focus_force()
             return
         self.register_window = TileRegisterWindow(
             self.root,
-            TEMPLATES_DIR,
-            on_saved_callback=self._update_template_count,
-            on_before_capture=self.overlay.hide,
+            self.templates_dir,
+            on_saved_callback=self._update_status_line,
+            on_before_capture=self._hide_overlay,
+            game_name=self.current_profile.name,
         )
 
+    def _open_region_window(self) -> None:
+        self._hide_overlay()
+        if self.region_window is not None and self.region_window.winfo_exists():
+            self.region_window.lift()
+            self.region_window.focus_force()
+            return
+        self.region_window = RegionSelectorWindow(
+            self.root,
+            current_region=self.scan_region,
+            on_region_changed=self._on_region_changed,
+            on_before_capture=self._hide_overlay,
+            game_name=self.current_profile.name,
+        )
+
+    def _on_region_changed(self, region: Optional[tuple[int, int, int, int]]) -> None:
+        self.scan_region = region
+        self._last_frame_bgr = None
+        try:
+            save_scan_region(self.scan_region_path, region)
+        except OSError as exc:
+            messagebox.showerror("保存エラー", f"読み取り範囲の保存に失敗しました：\n{exc}", parent=self.root)
+        self._update_status_line()
+
     def _start_scan_and_calculate(self) -> None:
-        if not TEMPLATES_DIR.exists() or not any(TEMPLATES_DIR.glob("*.png")):
-            messagebox.showwarning(
-                "牌の画像がまだありません",
-                "先に「牌の画像を登録する」から、ゲームで使う牌の画像を登録してください。",
-                parent=self.root,
-            )
+        if self._is_reading:
+            return
+        if not self._check_ready_for_scan(show_dialog=True):
             return
 
-        # 自分の画面・登録画面・前の赤い枠が写り込まないように一時的に隠す
+        # 自分の画面・サブ画面・前の赤い枠が写り込まないように一時的に隠す
         self.scan_btn.config(state="disabled")
-        self.overlay.hide()
-        self._register_was_shown = self._register_window_shown()
-        if self._register_was_shown:
+        self._hide_overlay()
+        self._register_was_shown = self._sub_window_shown(self.register_window)
+        self._region_was_shown = self._sub_window_shown(self.region_window)
+        if self._register_was_shown and self.register_window is not None:
             self.register_window.withdraw()
+        if self._region_was_shown and self.region_window is not None:
+            self.region_window.withdraw()
         self.root.withdraw()
         self.root.after(300, self._do_scan_and_calculate)
 
-    def _register_window_shown(self) -> bool:
-        win = self.register_window
+    @staticmethod
+    def _sub_window_shown(win: Optional[tk.Toplevel]) -> bool:
         try:
             return win is not None and bool(win.winfo_exists()) and win.state() != "withdrawn"
         except tk.TclError:
@@ -225,6 +785,11 @@ class MahjongAssistApp:
                         self.register_window.deiconify()
                     except tk.TclError:
                         pass
+                if self._region_was_shown and self.region_window is not None:
+                    try:
+                        self.region_window.deiconify()
+                    except tk.TclError:
+                        pass
                 self.root.lift()
                 self.root.focus_force()
 
@@ -233,38 +798,93 @@ class MahjongAssistApp:
 
         if error_text is not None or captured is None:
             self.scan_btn.config(state="normal")
-            self.result_text.set(error_text or "画面の取り込みに失敗しました。")
+            self.headline_label.config(fg="#c01c28")
+            self.headline_text.set("画面の取り込みに失敗しました")
+            self.summary_text.set(error_text or "")
             return
 
-        # 読み取りは数秒かかることがあるので、画面が固まらないよう別の流れで行う
-        self.result_text.set("画面から牌を読み取っています…（数秒かかることがあります）")
+        self._start_background_reading(captured, show_progress_text=True)
+
+    def _start_background_reading(
+        self,
+        captured: CapturedScreen,
+        show_progress_text: bool = False,
+    ) -> None:
+        self._is_reading = True
+        self.scan_btn.config(state="disabled")
+        self._last_frame_bgr = captured.image_bgr.copy()
+        self._last_screen_offset = (captured.offset_x, captured.offset_y)
+
+        mode = self.mode_var.get()
+        model_path = self.model_path
+        region = self.scan_region
+        templates_dir = self.templates_dir
+
+        if show_progress_text:
+            self.headline_label.config(fg="#1a5fb4")
+            self.headline_text.set("読み取り中…")
+            self.summary_text.set(
+                "AIで牌を読み取っています…" if mode == MODE_AI else "登録した画像で牌を読み取っています…（数秒かかることがあります）"
+            )
+
         result_box: dict[str, object] = {}
 
         def work() -> None:
             try:
-                result_box["reading"] = recognize_hand(captured, TEMPLATES_DIR)
-            except Exception as exc:  # 読み取り中の思わぬエラーも画面に出す
+                if mode == MODE_AI:
+                    if model_path is None:
+                        raise RuntimeError("AIモデルが見つかりません。")
+                    result_box["reading"] = recognize_hand_ai(
+                        captured,
+                        model_path,
+                        search_region=region,
+                    )
+                else:
+                    result_box["reading"] = recognize_hand(
+                        captured,
+                        templates_dir,
+                        search_region=region,
+                    )
+                if has_registered_call_buttons(templates_dir):
+                    result_box["buttons"] = detect_call_buttons(captured, templates_dir)
+                else:
+                    result_box["buttons"] = CallButtonsDetected()
+            except Exception as exc:
                 result_box["error"] = exc
 
         worker = threading.Thread(target=work, daemon=True)
         worker.start()
         self._wait_for_reading(worker, result_box)
 
-    def _wait_for_reading(self, worker: threading.Thread, result_box: dict) -> None:
+    def _wait_for_reading(self, worker: threading.Thread, result_box: dict[str, object]) -> None:
         if not self.root.winfo_exists():
             return
         if worker.is_alive():
             self.root.after(100, self._wait_for_reading, worker, result_box)
             return
+
+        self._is_reading = False
         self.scan_btn.config(state="normal")
         if "error" in result_box:
-            self.result_text.set(f"画面の読み取りに失敗しました：{result_box['error']}")
-            return
-        reading = result_box.get("reading")
-        if isinstance(reading, HandReading):
-            self._show_reading(reading)
+            self.headline_label.config(fg="#c01c28")
+            self.headline_text.set("画面の読み取りに失敗しました")
+            self.summary_text.set(str(result_box["error"]))
+        else:
+            reading = result_box.get("reading")
+            buttons = result_box.get("buttons")
+            if not isinstance(buttons, CallButtonsDetected):
+                buttons = CallButtonsDetected()
+            if isinstance(reading, HandReading):
+                self._show_reading(reading, buttons=buttons)
 
-    def _show_reading(self, reading: HandReading) -> None:
+        if self.auto_scan_var.get():
+            self._schedule_auto_scan(self._next_auto_interval_ms())
+
+    def _show_reading(
+        self,
+        reading: HandReading,
+        buttons: Optional[CallButtonsDetected] = None,
+    ) -> None:
         detected = reading.tiles
         self._reading_notes = self._make_reading_notes(reading)
         self.slots = [
@@ -277,16 +897,28 @@ class MahjongAssistApp:
         self._render_slots()
 
         if not detected:
+            self._hide_overlay()
+            self._last_call_analysis = None
+            self._last_call_rects = []
+            self._last_call_buttons = CallButtonsDetected()
             self._reading_notes = []
-            self.result_text.set(
-                "画面から登録済みの牌が見つかりませんでした。\n"
-                "・ゲームの画面がメインのモニターに映っているか\n"
-                "・手牌の牌を登録してあるか\n"
-                "を確かめてください。"
-            )
+            self.headline_label.config(fg="#c01c28")
+            self.headline_text.set("牌が見つかりませんでした")
+            if self.mode_var.get() == MODE_AI:
+                self.summary_text.set(
+                    "・ゲームの画面がメインのモニターに映っているか\n"
+                    "・「読み取り範囲を設定」で手牌だけを囲むとうまく読めることがあります"
+                )
+            else:
+                self.summary_text.set(
+                    "・ゲームの画面がメインのモニターに映っているか\n"
+                    "・手牌の牌を登録してあるか\n"
+                    "を確かめてください。"
+                )
+            self.detail_text.set("")
             return
 
-        self._recalculate_from_slots(keep_notes=True)
+        self._recalculate_from_slots(keep_notes=True, buttons=buttons)
 
     @staticmethod
     def _make_reading_notes(reading: HandReading) -> list[str]:
@@ -308,6 +940,14 @@ class MahjongAssistApp:
             )
         return notes
 
+    def _on_slot_manual_edit(self, _event: Optional[tk.Event] = None) -> None:
+        """ユーザーが手で牌を直したときに、自動読み込みによる上書きを防ぐ。"""
+        if self.auto_scan_var.get():
+            self.auto_scan_var.set(False)
+            self._cancel_auto_scan()
+            if "※手で直したため、自動読み込みをOFFにしました。" not in self._reading_notes:
+                self._reading_notes.append("※手で直したため、自動読み込みをOFFにしました。")
+
     def _render_slots(self) -> None:
         for child in self.slots_container.winfo_children():
             child.destroy()
@@ -317,35 +957,42 @@ class MahjongAssistApp:
                 self.slots_container,
                 text="まだ牌を読み取っていません。",
                 fg="#5e5c64",
-            ).grid(row=0, column=0, sticky="w", pady=4)
+            ).grid(row=0, column=0, sticky="w", pady=2)
             return
 
-        columns = 7
+        columns = self._slot_columns
         for idx, slot in enumerate(self.slots):
             row = (idx // columns) * 2
             col = idx % columns
-            suffix = "" if slot.rect is not None else "（手追加）"
+            suffix = "" if slot.rect is not None else "(手追加)"
             tk.Label(
                 self.slots_container,
                 text=f"{idx + 1}枚目{suffix}",
                 anchor="w",
-            ).grid(row=row, column=col, sticky="w", padx=3, pady=(4, 0))
+                font=("Meiryo UI", 8),
+            ).grid(row=row, column=col, sticky="w", padx=2, pady=(2, 0))
 
             combo = ttk.Combobox(
                 self.slots_container,
                 textvariable=slot.var,
                 values=self._tile_choices,
                 state="readonly",
-                width=14,
+                width=12,
             )
-            combo.grid(row=row + 1, column=col, padx=3, pady=(0, 4))
+            combo.bind("<<ComboboxSelected>>", self._on_slot_manual_edit)
+            combo.grid(row=row + 1, column=col, padx=2, pady=(0, 3))
 
     def _add_empty_slot(self) -> None:
+        self._on_slot_manual_edit()
         self.slots.append(HandSlot(var=tk.StringVar(value=ALL_TILES[0].label), rect=None))
         self._render_slots()
 
-    def _recalculate_from_slots(self, keep_notes: bool = False) -> None:
-        self.overlay.hide()
+    def _recalculate_from_slots(
+        self,
+        keep_notes: bool = False,
+        buttons: Optional[CallButtonsDetected] = None,
+    ) -> None:
+        self._hide_overlay()
         if not keep_notes:
             self._reading_notes = []
 
@@ -361,8 +1008,234 @@ class MahjongAssistApp:
             active_codes.append(tile.code)
             active_rects.append(slot.rect)
 
+        if len(active_codes) in CALL_HAND_COUNTS:
+            call_analysis = analyze_calls(active_codes)
+            self._show_call_analysis(
+                call_analysis,
+                active_rects,
+                buttons=buttons if buttons is not None else CallButtonsDetected(),
+            )
+            return
+
+        self._last_call_analysis = None
+        self._last_call_rects = []
+        self._last_call_buttons = CallButtonsDetected()
         analysis = calculate_best_discard(active_codes)
         self._show_analysis(analysis, active_rects)
+
+    def _pick_banner_anchor(
+        self,
+        active_rects: list[Optional[tuple[int, int, int, int]]],
+    ) -> tuple[int, int, bool, int, int]:
+        """鳴き案内バナーを邪魔にならない位置（手牌／読み取り範囲の少し上）へ置くための基準座標。"""
+        off_x, off_y = self._last_screen_offset
+        if self.scan_region is not None:
+            rx, ry, _rw, _rh = self.scan_region
+            return (off_x + rx, off_y + ry, True, off_x, off_y)
+        valid = [r for r in active_rects if r is not None]
+        if valid:
+            min_left = min(r[0] for r in valid)
+            min_top = min(r[1] for r in valid)
+            return (min_left, min_top, True, off_x, off_y)
+        return (off_x + 16, off_y + 16, False, off_x, off_y)
+
+    @staticmethod
+    def _format_call_line(opt: CallOption) -> str:
+        target = index_34_to_label(opt.target_index_34)
+        discard = index_34_to_label(opt.discard_index_34)
+        after_txt = "テンパイ" if opt.shanten_after == 0 else f"{opt.shanten_after}向聴"
+        return f"  ・{target} → {discard}切りで{after_txt}（{opt.reason}）"
+
+    def _update_call_banner(
+        self,
+        analysis: CallAnalysis,
+        active_rects: list[Optional[tuple[int, int, int, int]]],
+        buttons: CallButtonsDetected,
+    ) -> None:
+        anchor_x, anchor_y, place_above, min_x, min_y = self._pick_banner_anchor(active_rects)
+        pon = analysis.pon_options
+        chi = analysis.chi_options
+
+        # ゲームの「ポン」「チー」ボタンが見えているときは大きく強調して知らせる
+        if buttons.any_detected:
+            pon_ok = pon if buttons.has_pon else []
+            chi_ok = chi if buttons.has_chi else []
+            if analysis.current_shanten <= 0 or (not pon_ok and not chi_ok):
+                sub = "テンパイ中（鳴かず待ち）" if analysis.current_shanten <= 0 else "今は鳴かずに進めるのがおすすめ"
+                self.call_banner.show_message(
+                    title="今はスルー（鳴かない）",
+                    subtitle=sub,
+                    accent_color="#e01b24",
+                    anchor_x=anchor_x,
+                    anchor_y=anchor_y,
+                    place_above=place_above,
+                    min_x=min_x,
+                    min_y=min_y,
+                    emphasized=True,
+                )
+                return
+
+            pon_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in pon_ok[:3])
+            chi_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in chi_ok[:3])
+            if pon_ok and chi_ok:
+                title = f"ポン：{pon_names} ／ チー：{chi_names} OK！（それ以外はスルー）"
+            elif pon_ok:
+                title = f"{pon_names}ならポンOK！（それ以外はスルー）"
+            else:
+                title = f"{chi_names}ならチーOK！（それ以外はスルー）"
+
+            first_opt = pon_ok[0] if pon_ok else chi_ok[0]
+            first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
+            first_discard = index_34_to_label(first_opt.discard_index_34).split("（")[0]
+            first_after = "テンパイ" if first_opt.shanten_after == 0 else f"{first_opt.shanten_after}向聴"
+            self.call_banner.show_message(
+                title=title,
+                subtitle=f"{first_target} → {first_discard}切りで{first_after}（{first_opt.reason}）",
+                accent_color="#1c71d8",
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                place_above=place_above,
+                min_x=min_x,
+                min_y=min_y,
+                emphasized=True,
+            )
+            return
+
+        # ボタン未検出時は控えめに表示
+        if analysis.current_shanten <= 0:
+            self.call_banner.show_message(
+                title="テンパイ中（鳴かず待ち）",
+                subtitle="",
+                accent_color="#26a269",
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                place_above=place_above,
+                min_x=min_x,
+                min_y=min_y,
+                emphasized=False,
+            )
+            return
+
+        if not pon and not chi:
+            self.call_banner.show_message(
+                title="今は鳴かない（スルー）",
+                subtitle="",
+                accent_color="#6e7781",
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                place_above=place_above,
+                min_x=min_x,
+                min_y=min_y,
+                emphasized=False,
+            )
+            return
+
+        pon_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in pon[:3])
+        chi_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in chi[:3])
+        if pon and chi:
+            title = f"ポン：{pon_names} ／ チー：{chi_names}"
+        elif pon:
+            title = f"ポンしてよい牌：{pon_names}"
+        else:
+            title = f"チーしてよい牌（左から）：{chi_names}"
+
+        first_opt = pon[0] if pon else chi[0]
+        first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
+        first_discard = index_34_to_label(first_opt.discard_index_34).split("（")[0]
+        first_after = "テンパイ" if first_opt.shanten_after == 0 else f"{first_opt.shanten_after}向聴"
+        self.call_banner.show_message(
+            title=title,
+            subtitle=f"{first_target} → {first_discard}切りで{first_after}（{first_opt.reason}）",
+            accent_color="#3584e4",
+            anchor_x=anchor_x,
+            anchor_y=anchor_y,
+            place_above=place_above,
+            min_x=min_x,
+            min_y=min_y,
+            emphasized=False,
+        )
+
+    def _show_call_analysis(
+        self,
+        analysis: CallAnalysis,
+        active_rects: list[Optional[tuple[int, int, int, int]]],
+        buttons: Optional[CallButtonsDetected] = None,
+    ) -> None:
+        if analysis.error_message is not None:
+            self._last_call_analysis = None
+            self._last_call_rects = []
+            self._last_call_buttons = CallButtonsDetected()
+            self.headline_label.config(fg="#c01c28")
+            self.headline_text.set("手牌を直してから再計算してください")
+            self.summary_text.set(analysis.error_message)
+            self.detail_text.set("\n".join(self._reading_notes))
+            return
+
+        btns = buttons if buttons is not None else CallButtonsDetected()
+        self._last_call_analysis = analysis
+        self._last_call_rects = list(active_rects)
+        self._last_call_buttons = btns
+
+        if analysis.current_shanten <= 0:
+            self.headline_label.config(fg="#26a269")
+            self.headline_text.set("テンパイ中（鳴かずに上がり待ちがおすすめ）")
+            self.summary_text.set(
+                f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
+                "鳴いていないならリーチも検討できます。牌を引いたら切る牌を計算します。"
+            )
+            self.detail_text.set("\n".join(self._reading_notes))
+            self._update_call_banner(analysis, active_rects, btns)
+            return
+
+        pon = analysis.pon_options
+        chi = analysis.chi_options
+        if not pon and not chi:
+            self.headline_label.config(fg="#1f2328")
+            self.headline_text.set("今は鳴かないのがおすすめ")
+            self.summary_text.set(
+                f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
+                "鳴くと役なしになりやすいため、牌を引いて（ツモして）進めるのがおすすめです。"
+                "（読み取りもれは「牌を1枚追加する」で足せます）"
+            )
+            self.detail_text.set("\n".join(self._reading_notes))
+            self._update_call_banner(analysis, active_rects, btns)
+            return
+
+        pon_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in pon[:3])
+        chi_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in chi[:3])
+        if pon and chi:
+            headline = f"ポン：{pon_names} ／ チー：{chi_names}"
+        elif pon:
+            headline = f"ポンしてよい牌：{pon_names}"
+        else:
+            headline = f"チーしてよい牌（左から）：{chi_names}"
+
+        summary_lines = [f"今の状態：{_format_shanten(analysis.current_shanten)}（相手の番の目安）"]
+        if pon:
+            summary_lines.append("【ポンしてよい牌】")
+            summary_lines.extend(self._format_call_line(o) for o in pon[:2])
+        if chi:
+            summary_lines.append("【チーしてよい牌（左の人から）】")
+            summary_lines.extend(self._format_call_line(o) for o in chi[:2])
+
+        self.headline_label.config(fg="#1a5fb4")
+        self.headline_text.set(headline)
+        self.summary_text.set("\n".join(summary_lines))
+        self._update_call_banner(analysis, active_rects, btns)
+
+        detail_lines: list[str] = []
+        if len(pon) > 2:
+            detail_lines.append("その他のポン候補：")
+            detail_lines.extend(self._format_call_line(o) for o in pon[2:5])
+        if len(chi) > 2:
+            detail_lines.append("その他のチー候補（左の人から）：")
+            detail_lines.extend(self._format_call_line(o) for o in chi[2:5])
+        detail_lines.append("※牌を1枚引いて（ツモして）14枚になったら切る牌を計算します。")
+        detail_lines.append("※場風・自風・ドラ・他家の捨て牌は見ていません。")
+        if self._reading_notes:
+            detail_lines.append("")
+            detail_lines.extend(self._reading_notes)
+        self.detail_text.set("\n".join(detail_lines))
 
     def _show_analysis(
         self,
@@ -370,16 +1243,25 @@ class MahjongAssistApp:
         active_rects: list[Optional[tuple[int, int, int, int]]],
     ) -> None:
         if analysis.error_message is not None:
-            self.result_text.set("\n".join([analysis.error_message, *self._reading_notes]))
+            self.headline_label.config(fg="#c01c28")
+            self.headline_text.set("手牌を直してから再計算してください")
+            self.summary_text.set(analysis.error_message)
+            self.detail_text.set("\n".join(self._reading_notes))
             return
 
         if analysis.is_agari:
-            self.result_text.set("今の状態：すでに上がり（和了）の形です！")
+            self.headline_label.config(fg="#26a269")
+            self.headline_text.set("すでに上がり（和了）の形です！")
+            self.summary_text.set("今の状態：上がり（和了）")
+            self.detail_text.set("\n".join(self._reading_notes))
             return
 
         best = analysis.best_candidate
         if best is None:
-            self.result_text.set("おすすめの切る牌が見つかりませんでした。")
+            self.headline_label.config(fg="#1f2328")
+            self.headline_text.set("おすすめの切る牌が見つかりませんでした")
+            self.summary_text.set("")
+            self.detail_text.set("\n".join(self._reading_notes))
             return
 
         useful_labels = [index_34_to_label(i) for i in best.useful_tile_indices]
@@ -390,20 +1272,20 @@ class MahjongAssistApp:
         else:
             useful_text = "なし"
 
-        lines = [
-            f"今の状態：{_format_shanten(analysis.current_shanten)}",
-            f"今切るべき牌：{code_to_label(best.tile_code)}",
-            (
-                f"切ったあと：{_format_shanten(best.shanten_after)} ／ "
-                f"手が進む牌（受け入れ）：{best.ukeire_count}枚（{useful_text}）"
-            ),
-        ]
+        # 「今切るべき牌」は赤文字・太字で一番上の目立つ位置に表示する
+        self.headline_label.config(fg="#d00000")
+        self.headline_text.set(f"今切るべき牌：{code_to_label(best.tile_code)}")
+        self.summary_text.set(
+            f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
+            f"切ったあと：{_format_shanten(best.shanten_after)} ／ "
+            f"手が進む牌（受け入れ）：{best.ukeire_count}枚（{useful_text}）"
+        )
 
+        detail_lines: list[str] = []
         if len(analysis.candidates) > 1:
-            lines.append("")
-            lines.append("その他の候補（上位）：")
+            detail_lines.append("その他の候補（上位）：")
             for rank, cand in enumerate(analysis.candidates[1:4], start=2):
-                lines.append(
+                detail_lines.append(
                     f"  {rank}. {code_to_label(cand.tile_code)}"
                     f"（切ったあと：{_format_shanten(cand.shanten_after)} ／ "
                     f"受け入れ：{cand.ukeire_count}枚）"
@@ -412,19 +1294,23 @@ class MahjongAssistApp:
         rect = active_rects[best.hand_slot_index]
         if rect is not None:
             x, y, w, h = rect
+            self._last_overlay_rect = (x, y, w, h)
             self.overlay.show_rect(x, y, w, h)
         else:
-            lines.append("")
-            lines.append("※手で追加した牌のため、画面上の赤い枠は表示していません。")
+            detail_lines.append("")
+            detail_lines.append("※手で追加した牌のため、画面上の赤い枠は表示していません。")
 
         if self._reading_notes:
-            lines.append("")
-            lines.extend(self._reading_notes)
+            if detail_lines:
+                detail_lines.append("")
+            detail_lines.extend(self._reading_notes)
 
-        self.result_text.set("\n".join(lines))
+        self.detail_text.set("\n".join(detail_lines))
 
     def _on_close(self) -> None:
+        self._cancel_auto_scan()
         self.overlay.destroy()
+        self.call_banner.destroy()
         self.root.destroy()
 
 

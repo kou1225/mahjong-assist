@@ -85,8 +85,71 @@ def main():
     a = calculate_best_discard("1m 2m 3m 4p 5p 6p 7s 8s 9s 1z 1z 5z 5z".split())
     check("13枚なら引いてからと案内する", a.error_message is not None and "引いて" in a.error_message)
 
+    check_ai()
+    check_calls()
+
     print("失敗:", len(failures))
     return 1 if failures else 0
+
+
+def check_ai():
+    """AIで読む仕組み（同梱モデルの読み込み・窓に分けた読み取り）を確かめる。"""
+    from modules import ai_recognizer as ai
+    from modules.tile_recognizer import DetectedTile
+
+    model = ROOT / "models" / ai.DEFAULT_MODEL_NAME
+    check("AIモデルが同梱されている", model.is_file())
+    if not model.is_file():
+        return
+    _session, names, imgsz = ai._load_session(model)
+    check("AIモデルの牌の種類が37種で、想定どおりの並び", names == ai.FALLBACK_CLASS_NAMES and imgsz == 640,
+          (len(names), imgsz))
+    blank = np.full((1080, 1920, 3), (40, 110, 50), np.uint8)
+    r = ai.recognize_hand_ai(CapturedScreen(blank, 0, 0, 1920, 1080), model)
+    check("AI: 牌がない画面では何も出さない", r.tiles == [], [t.code for t in r.tiles])
+
+    # 画面を窓に分けて読んだ結果のつなぎ合わせを、決まった答えを返す偽のAIで確かめる
+    hand = "1m 2m 3m 0m 5m 4p 5p 6p 7s 8s 9s 5z 5z 2s".split()
+    img, boxes = synth.screen(hand, seed=3)
+    base_ptr = img.__array_interface__["data"][0]
+
+    def fake_detect(_s, _n, _i, crop, _c):
+        off = crop.__array_interface__["data"][0] - base_ptr
+        oy, ox = divmod(off // 3, img.shape[1])
+        h, w = crop.shape[:2]
+        if w >= img.shape[1]:
+            return []  # 全体を縮めると小さすぎて読めない状況をまねる
+        out = []
+        for code, x, y in boxes:
+            x1, y1 = max(x, ox), max(y, oy)
+            x2, y2 = min(x + synth.TW, ox + w), min(y + synth.TH, oy + h)
+            if x2 - x1 > 8 and y2 - y1 > 8:
+                whole = x1 == x and x2 == x + synth.TW
+                out.append(DetectedTile(code, x1 - ox, y1 - oy, x2 - x1, y2 - y1, 0.9 if whole else 0.95))
+        return out
+
+    real_detect, real_load = ai._detect_on_crop, ai._load_session
+    try:
+        ai._detect_on_crop = fake_detect
+        ai._load_session = lambda _p: (None, ai.FALLBACK_CLASS_NAMES, 640)
+        r = ai.recognize_hand_ai(CapturedScreen(img, 0, 0, img.shape[1], img.shape[0]), model)
+        ok = [t.code for t in r.tiles] == hand and all(t.width == synth.TW for t in r.tiles)
+        check("AI: 小さい牌は画面を分けて読み、切れた牌を混ぜない", ok, [(t.code, t.width) for t in r.tiles])
+    finally:
+        ai._detect_on_crop, ai._load_session = real_detect, real_load
+
+
+def check_calls():
+    """鳴きの目安（ポン・チー）を確かめる。"""
+    from modules.call_advisor import analyze_calls
+
+    a = analyze_calls("1m 2m 3m 4p 5p 6p 7s 8s 9s 2z 5z 5z 9m".split())
+    check("鳴き: 白の対子はポンしてよい", any(o.target_index_34 == 31 for o in a.pon_options),
+          [o.target_index_34 for o in a.pon_options])
+    a = analyze_calls("1m 2m 3m 4p 5p 6p 7s 8s 9s 1z 1z 5z 5z".split())
+    check("鳴き: テンパイ中は鳴かない", a.current_shanten == 0 and not a.pon_options and not a.chi_options)
+    a = analyze_calls("1m 2m 3m 4p 5p 6p 7s 8s 9s 1z 5z".split())
+    check("鳴き: 枚数が合わないときは知らせる", a.error_message is not None)
 
 
 if __name__ == "__main__":

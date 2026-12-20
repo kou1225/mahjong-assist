@@ -6,10 +6,13 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# ユーザーが登録したゲームの牌画像・スクリーンショット（GitHubに含めない）
+# ユーザーが登録したゲームの牌画像・範囲設定・スクリーンショット（GitHubに含めない）
 data/templates/*.png
 data/templates/*.jpg
 data/templates/*.jpeg
 data/templates/*.bmp
+data/scan_region.json
+data/games.json
+data/games/
 data/screenshots/
 *.png

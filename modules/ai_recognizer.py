@@ -1,0 +1,315 @@
+"""③-B AIによる牌の読み取りモジュール（ONNX Runtime・CPU専用・完全ローカル）。
+
+nikmomo/Mahjong-YOLO（Ultralytics YOLOv11n ベース・AGPL-3.0）の ONNX モデルを使い、
+牌の画像を登録しなくても画面から手牌を検出します。
+"""
+
+import ast
+from pathlib import Path
+import sys
+from typing import Optional
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+from modules.screen_capture import CapturedScreen
+from modules.tile_recognizer import (
+    DetectedTile,
+    HandReading,
+    _apply_nms,
+    _group_rows,
+    _offset,
+    _pick_hand_row,
+)
+
+DEFAULT_MODEL_NAME = "mahjong-yolon-best.onnx"
+
+# メタデータからクラス名が読めないときの保険（models/nano/mahjong-yolon-best.onnx と同じ順）
+FALLBACK_CLASS_NAMES: list[str] = [
+    "1m", "1p", "1s", "1z", "2m", "2p", "2s", "2z",
+    "3m", "3p", "3s", "3z", "4m", "4p", "4s", "4z",
+    "5m", "5p", "5s", "5z", "6m", "6p", "6s", "6z",
+    "7m", "7p", "7s", "7z", "8m", "8p", "8s",
+    "9m", "9p", "9s", "0m", "0p", "0s",
+]
+
+# 初回だけ読み込んで使い回すキャッシュ
+_session_cache: dict[Path, tuple[ort.InferenceSession, list[str], int]] = {}
+
+
+def resolve_model_path(base_dir: Path, model_name: str = DEFAULT_MODEL_NAME) -> Optional[Path]:
+    """ONNXモデルの場所を探す（PyInstallerのexe実行にも対応）。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "models" / model_name)
+    candidates.append(base_dir / "models" / model_name)
+    candidates.append(Path(__file__).resolve().parent.parent / "models" / model_name)
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _load_session(model_path: Path) -> tuple[ort.InferenceSession, list[str], int]:
+    resolved = model_path.resolve()
+    cached = _session_cache.get(resolved)
+    if cached is not None:
+        return cached
+
+    # CPUだけで動かす（GPU環境や外部通信は一切使わない）
+    # 日本語を含むパスでも安定するよう bytes で読み込む
+    model_bytes = resolved.read_bytes()
+    session = ort.InferenceSession(model_bytes, providers=["CPUExecutionProvider"])
+
+    meta = session.get_modelmeta().custom_metadata_map or {}
+    class_names = list(FALLBACK_CLASS_NAMES)
+    names_raw = meta.get("names")
+    if names_raw:
+        try:
+            parsed = ast.literal_eval(names_raw)
+            if isinstance(parsed, dict) and parsed:
+                class_names = [str(parsed[i]) for i in range(len(parsed))]
+            elif isinstance(parsed, list) and parsed:
+                class_names = [str(x) for x in parsed]
+        except Exception:
+            pass
+
+    inp_shape = session.get_inputs()[0].shape
+    imgsz = 640
+    if len(inp_shape) >= 4 and isinstance(inp_shape[2], int) and inp_shape[2] > 0:
+        imgsz = int(inp_shape[2])
+
+    entry = (session, class_names, imgsz)
+    _session_cache[resolved] = entry
+    return entry
+
+
+def _letterbox(image_rgb: np.ndarray, size: int) -> tuple[np.ndarray, float, int, int]:
+    """縦横比を保ったまま指定サイズに収め、余白をグレーで埋める。"""
+    h, w = image_rgb.shape[:2]
+    scale = min(size / w, size / h)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    resized = cv2.resize(image_rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+    pad_w = (size - new_w) / 2.0
+    pad_h = (size - new_h) / 2.0
+    top = int(round(pad_h - 0.1))
+    bottom = int(round(pad_h + 0.1))
+    left = int(round(pad_w - 0.1))
+    right = int(round(pad_w + 0.1))
+
+    padded = cv2.copyMakeBorder(
+        resized,
+        top,
+        bottom,
+        left,
+        right,
+        cv2.BORDER_CONSTANT,
+        value=(114, 114, 114),
+    )
+    return padded, scale, left, top
+
+
+def _detect_on_crop(
+    session: ort.InferenceSession,
+    class_names: list[str],
+    imgsz: int,
+    crop_bgr: np.ndarray,
+    conf_threshold: float,
+) -> list[DetectedTile]:
+    """切り出した画像に対してYOLOv11 ONNX推論を実行し、重なりを除いて返す。"""
+    h, w = crop_bgr.shape[:2]
+    if h == 0 or w == 0:
+        return []
+
+    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    inp, scale, pad_x, pad_y = _letterbox(rgb, imgsz)
+    blob = np.transpose(inp.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
+
+    input_name = session.get_inputs()[0].name
+    output = session.run(None, {input_name: blob})[0]
+    preds = output[0].T  # (8400, 4 + クラス数)
+
+    boxes = preds[:, :4]
+    scores_all = preds[:, 4:]
+    cls_ids = np.argmax(scores_all, axis=1)
+    confs = scores_all[np.arange(scores_all.shape[0]), cls_ids]
+    keep = confs >= conf_threshold
+    if not np.any(keep):
+        return []
+
+    candidates: list[DetectedTile] = []
+    for (cx, cy, bw, bh), cid, sc in zip(boxes[keep], cls_ids[keep], confs[keep]):
+        idx = int(cid)
+        if not (0 <= idx < len(class_names)):
+            continue
+        x1 = (float(cx) - float(bw) / 2.0 - pad_x) / scale
+        y1 = (float(cy) - float(bh) / 2.0 - pad_y) / scale
+        x2 = (float(cx) + float(bw) / 2.0 - pad_x) / scale
+        y2 = (float(cy) + float(bh) / 2.0 - pad_y) / scale
+
+        x1 = max(0.0, min(float(w), x1))
+        y1 = max(0.0, min(float(h), y1))
+        x2 = max(0.0, min(float(w), x2))
+        y2 = max(0.0, min(float(h), y2))
+
+        box_w = x2 - x1
+        box_h = y2 - y1
+        # 極端に小さい／画面全体を覆う異常な枠は外す
+        if box_w < 8 or box_h < 8:
+            continue
+        if box_w > w * 0.6 and box_h > h * 0.9:
+            continue
+
+        candidates.append(
+            DetectedTile(
+                code=class_names[idx],
+                x=int(round(x1)),
+                y=int(round(y1)),
+                width=int(round(box_w)),
+                height=int(round(box_h)),
+                score=float(sc),
+            )
+        )
+
+    return _apply_nms(candidates, overlap_threshold=0.35)
+
+
+# 大きな画面を、AIが読みやすい大きさの窓に分けて読むときの設定
+TILE_WINDOW = 640
+TILE_STRIDE = 480
+# AIの枠は大きさが少しばらつくので、同じ列とみなす高さの比を広めにとる
+AI_SIZE_LOW = 0.75
+AI_SIZE_HIGH = 1.33
+
+
+def _detect_tiled(
+    session: ort.InferenceSession,
+    class_names: list[str],
+    imgsz: int,
+    crop_bgr: np.ndarray,
+    conf_threshold: float,
+) -> list[DetectedTile]:
+    """画像を重なりのある窓に分けて読み、牌を小さくしすぎずに検出する。
+
+    画面全体をそのまま 640px に縮めると、牌が小さくなって読めないことがあるため。
+    """
+    h, w = crop_bgr.shape[:2]
+    if max(h, w) <= int(TILE_WINDOW * 1.5):
+        return _detect_on_crop(session, class_names, imgsz, crop_bgr, conf_threshold)
+
+    def starts(length: int) -> list[int]:
+        if length <= TILE_WINDOW:
+            return [0]
+        points = list(range(0, length - TILE_WINDOW, TILE_STRIDE))
+        points.append(length - TILE_WINDOW)
+        return sorted(set(points))
+
+    found: list[DetectedTile] = []
+    edge = 3
+    for y0 in starts(h):
+        for x0 in starts(w):
+            win = crop_bgr[y0:y0 + TILE_WINDOW, x0:x0 + TILE_WINDOW]
+            win_h, win_w = win.shape[:2]
+            for t in _detect_on_crop(session, class_names, imgsz, win, conf_threshold):
+                # 窓の内側の切れ目にかかった（牌が途中で切れた）枠は使わない
+                cut_left = x0 > 0 and t.x <= edge
+                cut_top = y0 > 0 and t.y <= edge
+                cut_right = x0 + win_w < w and t.x + t.width >= win_w - edge
+                cut_bottom = y0 + win_h < h and t.y + t.height >= win_h - edge
+                if cut_left or cut_top or cut_right or cut_bottom:
+                    continue
+                found.append(DetectedTile(t.code, t.x + x0, t.y + y0, t.width, t.height, t.score))
+    return _apply_nms(found, overlap_threshold=0.35)
+
+
+def _pick_hand_row_in_region(tiles: list[DetectedTile]) -> tuple[list[DetectedTile], int, int]:
+    """ユーザーが指定した「手牌の範囲」の中から手牌の列を選ぶ。
+
+    AI検出では牌の枠がわずかに狭くなりやすいため、指定範囲内では
+    小さな隙間（1枚の検出漏れなど）で右側の手牌を鳴き牌扱いして切り捨てないようにする。
+    """
+    if not tiles:
+        return [], 0, 0
+    rows = _group_rows(tiles, AI_SIZE_LOW, AI_SIZE_HIGH)
+    rows_2 = [r for r in rows if len(r) >= 2] or rows
+    biggest = max(r[0].height for r in rows_2)
+    big_rows = [r for r in rows_2 if r[0].height >= biggest * AI_SIZE_LOW]
+    best_row = max(big_rows, key=lambda r: (len(r), r[0].y))
+    best_row.sort(key=lambda t: t.x)
+    others = len(tiles) - len(best_row)
+    return best_row, 0, others
+
+
+def recognize_hand_ai(
+    captured: CapturedScreen,
+    model_path: Path,
+    conf_threshold: float = 0.22,
+    search_region: Optional[tuple[int, int, int, int]] = None,
+) -> HandReading:
+    """取り込んだ画面から、AI（ONNXモデル）で手牌を読み取る。
+
+    Args:
+        captured: 取り込んだ画面画像。
+        model_path: ONNXモデルのファイルパス。
+        conf_threshold: 検出スコアの下限（0.0〜1.0）。
+        search_region: ユーザーが設定した読み取り範囲 (x, y, width, height)。
+            省略時は画面全体を調べ、手牌が少なければ下部45%でも再確認する。
+    """
+    session, class_names, imgsz = _load_session(model_path)
+
+    image = captured.image_bgr
+    base_x, base_y = captured.offset_x, captured.offset_y
+    if image.shape[0] == 0 or image.shape[1] == 0:
+        return HandReading(tiles=[])
+
+    if search_region is not None:
+        rx, ry, rw, rh = search_region
+        rx, ry = max(0, int(rx)), max(0, int(ry))
+        x_end = min(image.shape[1], rx + int(rw))
+        y_end = min(image.shape[0], ry + int(rh))
+        if x_end <= rx or y_end <= ry:
+            return HandReading(tiles=[])
+        crop = image[ry:y_end, rx:x_end]
+        found = _detect_tiled(session, class_names, imgsz, crop, conf_threshold)
+        hand, side, others = _pick_hand_row_in_region(found)
+        return HandReading(
+            tiles=_offset(hand, base_x + rx, base_y + ry),
+            scale=1.0,
+            side_tiles=side,
+            other_tiles=others,
+            all_found=_offset(found, base_x + rx, base_y + ry),
+        )
+
+    # 範囲未指定時：まず画面全体を読み、v2と同じ仕組みで捨て牌・鳴き牌を外す
+    found_full = _detect_on_crop(session, class_names, imgsz, image, conf_threshold)
+    hand_full, side_full, others_full = _pick_hand_row(found_full, AI_SIZE_LOW, AI_SIZE_HIGH)
+    best = HandReading(
+        tiles=_offset(hand_full, base_x, base_y),
+        scale=1.0,
+        side_tiles=side_full,
+        other_tiles=others_full,
+        all_found=_offset(found_full, base_x, base_y),
+    )
+
+    # 画面全体だと牌が小さくて8枚未満しか拾えない場合は、下の半分を小さな窓に分けて
+    # 牌を縮めすぎずに読み直す（手牌はふつう画面の下にある）
+    if len(best.tiles) < 8 and image.shape[0] >= 200:
+        split_y = int(image.shape[0] * 0.5)
+        crop_bottom = image[split_y:, :]
+        found_bot = _detect_tiled(session, class_names, imgsz, crop_bottom, conf_threshold)
+        hand_bot, side_bot, others_bot = _pick_hand_row(found_bot, AI_SIZE_LOW, AI_SIZE_HIGH)
+        if len(hand_bot) > len(best.tiles):
+            best = HandReading(
+                tiles=_offset(hand_bot, base_x, base_y + split_y),
+                scale=1.0,
+                side_tiles=side_bot,
+                other_tiles=others_bot,
+                all_found=_offset(found_bot, base_x, base_y + split_y),
+            )
+
+    return best

@@ -9,12 +9,15 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from modules.call_advisor import CALL_BUTTON_ITEMS
 from modules.screen_capture import capture_primary_screen
 from tiles import ALL_TILES
 
-MAX_CANVAS_W = 960
-MAX_CANVAS_H = 540
-PREVIEW_MAX_SIZE = 120
+REGISTER_ITEMS: list[tuple[str, str]] = [(tile.code, tile.label) for tile in ALL_TILES] + list(CALL_BUTTON_ITEMS)
+
+MAX_CANVAS_W = 840
+MAX_CANVAS_H = 472
+PREVIEW_MAX_SIZE = 104
 MIN_CROP_SIZE = 8
 
 
@@ -27,6 +30,7 @@ class TileRegisterWindow(tk.Toplevel):
         templates_dir: Path,
         on_saved_callback: Optional[Callable[[], None]] = None,
         on_before_capture: Optional[Callable[[], None]] = None,
+        game_name: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
         self.parent = parent
@@ -34,13 +38,15 @@ class TileRegisterWindow(tk.Toplevel):
         self.on_saved_callback = on_saved_callback
         self.on_before_capture = on_before_capture
 
-        self.title("牌の画像を登録する")
-        self.resizable(False, False)
+        title = f"牌の画像を登録する（{game_name}）" if game_name else "牌の画像を登録する"
+        self.title(title)
+        self.resizable(True, True)
 
         self._captured_bgr: Optional[np.ndarray] = None
         self._display_scale: float = 1.0
         self._canvas_photo: Optional[ImageTk.PhotoImage] = None
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
+        self._registered_photo: Optional[ImageTk.PhotoImage] = None
 
         self._drag_start: Optional[tuple[int, int]] = None
         self._selection_rect_id: Optional[int] = None
@@ -55,8 +61,9 @@ class TileRegisterWindow(tk.Toplevel):
             text=(
                 "①「画面を取り込む」を押す → "
                 "② 画像の上で牌をマウスで四角く囲む → "
-                "③ 右側で牌の種類を選んで「この牌を保存する」を押してください\n"
+                "③ 右側で種類を選んで「この画像を保存する」を押してください\n"
                 "※ 牌のふち（枠線）が少し入るように囲むと読み取りやすくなります。"
+                "一覧の一番下でゲームの「ポン」「チー」ボタンも登録できます。"
             ),
             anchor="w",
             justify="left",
@@ -107,35 +114,49 @@ class TileRegisterWindow(tk.Toplevel):
         self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
 
-        # 右側：切り抜きプレビュー＆牌の種類一覧＆保存ボタン
-        right_panel = tk.Frame(body, width=260)
+        # 右側：プレビュー2枠（囲んだ牌／登録済みの写真）＆牌の種類一覧＆保存ボタン
+        right_panel = tk.Frame(body, width=280)
         right_panel.pack(side="left", fill="y")
 
-        preview_frame = tk.LabelFrame(right_panel, text="囲んだ牌のプレビュー", width=240, height=150)
-        preview_frame.pack(fill="x", pady=(0, 8))
+        previews_row = tk.Frame(right_panel)
+        previews_row.pack(fill="x", pady=(0, 6))
+
+        preview_frame = tk.LabelFrame(previews_row, text="囲んだ牌", width=132, height=138)
+        preview_frame.pack(side="left", padx=(0, 6))
         preview_frame.pack_propagate(False)
 
-        self.preview_label = tk.Label(preview_frame, text="まだ囲んでいません")
+        self.preview_label = tk.Label(preview_frame, text="未選択", justify="center")
         self.preview_label.pack(expand=True)
 
-        list_frame = tk.LabelFrame(right_panel, text="牌の種類を選ぶ（34種＋赤ドラ3種）")
-        list_frame.pack(fill="both", expand=True, pady=(0, 8))
+        reg_frame = tk.LabelFrame(previews_row, text="登録済みの写真", width=132, height=138)
+        reg_frame.pack(side="left")
+        reg_frame.pack_propagate(False)
+
+        self.registered_preview_label = tk.Label(reg_frame, text="一覧で牌を\n選ぶと表示", justify="center")
+        self.registered_preview_label.pack(expand=True)
+
+        self.registered_info_label = tk.Label(right_panel, text="", anchor="w", fg="#5e5c64")
+        self.registered_info_label.pack(fill="x", pady=(0, 4))
+
+        list_frame = tk.LabelFrame(right_panel, text="種類を選ぶ（牌37種＋鳴きボタン2種）")
+        list_frame.pack(fill="both", expand=True, pady=(0, 6))
 
         scrollbar = tk.Scrollbar(list_frame, orient="vertical")
         self.tile_listbox = tk.Listbox(
             list_frame,
             yscrollcommand=scrollbar.set,
-            height=15,
+            height=13,
             width=26,
             exportselection=False,
         )
         scrollbar.config(command=self.tile_listbox.yview)
         self.tile_listbox.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
+        self.tile_listbox.bind("<<ListboxSelect>>", self._on_tile_selected)
 
         btn_save = tk.Button(
             right_panel,
-            text="この牌を保存する",
+            text="この画像を保存する",
             command=self._save_selected_tile,
             pady=6,
         )
@@ -143,7 +164,7 @@ class TileRegisterWindow(tk.Toplevel):
 
         btn_delete = tk.Button(
             right_panel,
-            text="選んだ牌の登録を消す",
+            text="選んだ登録を消す",
             command=self._delete_selected_tile,
             pady=4,
         )
@@ -313,21 +334,76 @@ class TileRegisterWindow(tk.Toplevel):
         self._preview_photo = ImageTk.PhotoImage(pil_img)
         self.preview_label.config(image=self._preview_photo, text="")
 
+    def _on_tile_selected(self, _event: Optional[tk.Event] = None) -> None:
+        selection = self.tile_listbox.curselection()
+        if not selection:
+            self._show_registered_preview(None)
+            return
+        self._show_registered_preview(int(selection[0]))
+
+    def _show_registered_preview(self, list_index: Optional[int]) -> None:
+        """一覧で選んだ牌／鳴きボタンの登録済み写真を読み込んで表示する。"""
+        if list_index is None or not (0 <= list_index < len(REGISTER_ITEMS)):
+            self._registered_photo = None
+            self.registered_preview_label.config(image="", text="一覧で牌を\n選ぶと表示")
+            self.registered_info_label.config(text="")
+            return
+
+        code, label = REGISTER_ITEMS[list_index]
+        path = self.templates_dir / f"{code}.png"
+        if not path.is_file():
+            self._registered_photo = None
+            self.registered_preview_label.config(image="", text="まだ登録\nされていません")
+            self.registered_info_label.config(text=f"{label}：未登録")
+            return
+
+        try:
+            raw_bytes = path.read_bytes()
+            buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+            img_bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        except Exception:
+            img_bgr = None
+
+        if img_bgr is None or img_bgr.size == 0:
+            self._registered_photo = None
+            self.registered_preview_label.config(image="", text="読み込めません\nでした")
+            self.registered_info_label.config(text=f"{label}：読み込み失敗")
+            return
+
+        h, w = img_bgr.shape[:2]
+        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+        scale = min(PREVIEW_MAX_SIZE / w, PREVIEW_MAX_SIZE / h)
+        disp_w = max(1, int(round(w * scale)))
+        disp_h = max(1, int(round(h * scale)))
+        pil_img = pil_img.resize((disp_w, disp_h), Image.Resampling.NEAREST)
+
+        self._registered_photo = ImageTk.PhotoImage(pil_img)
+        self.registered_preview_label.config(image=self._registered_photo, text="")
+        self.registered_info_label.config(text=f"登録済み：{label}（{w}×{h}px）")
+
     def _refresh_tile_list(self, keep_index: Optional[int] = None) -> None:
         self.tile_listbox.delete(0, tk.END)
-        saved_count = 0
-        for tile in ALL_TILES:
-            exists = (self.templates_dir / f"{tile.code}.png").exists()
+        tile_saved = 0
+        btn_saved = 0
+        tile_codes = {t.code for t in ALL_TILES}
+        for code, label in REGISTER_ITEMS:
+            exists = (self.templates_dir / f"{code}.png").exists()
             if exists:
-                saved_count += 1
+                if code in tile_codes:
+                    tile_saved += 1
+                else:
+                    btn_saved += 1
                 prefix = "✓ "
             else:
                 prefix = "　 "
-            self.tile_listbox.insert(tk.END, f"{prefix}{tile.label}")
+            self.tile_listbox.insert(tk.END, f"{prefix}{label}")
 
-        self.count_label.config(text=f"登録済み：{saved_count} / {len(ALL_TILES)} 種類")
+        self.count_label.config(
+            text=f"登録済み：牌 {tile_saved} / {len(ALL_TILES)} 種 ／ 鳴きボタン {btn_saved} / {len(CALL_BUTTON_ITEMS)} 種"
+        )
 
-        if keep_index is not None and 0 <= keep_index < len(ALL_TILES):
+        if keep_index is not None and 0 <= keep_index < len(REGISTER_ITEMS):
             self.tile_listbox.selection_set(keep_index)
             self.tile_listbox.see(keep_index)
 
@@ -336,16 +412,16 @@ class TileRegisterWindow(tk.Toplevel):
             messagebox.showwarning("まだ画面がありません", "先に「画面を取り込む（撮り直す）」を押してください。", parent=self)
             return
         if self._selected_crop_box is None:
-            messagebox.showwarning("まだ牌を囲んでいません", "画像の上で牌をマウスで四角く囲んでください。", parent=self)
+            messagebox.showwarning("まだ範囲を囲んでいません", "画像の上で牌またはボタンをマウスで四角く囲んでください。", parent=self)
             return
 
         selection = self.tile_listbox.curselection()
         if not selection:
-            messagebox.showwarning("牌の種類が未選択です", "右側の一覧から牌の種類を選んでください。", parent=self)
+            messagebox.showwarning("種類が未選択です", "右側の一覧から種類を選んでください。", parent=self)
             return
 
         list_index = int(selection[0])
-        tile = ALL_TILES[list_index]
+        code, label = REGISTER_ITEMS[list_index]
         x1, y1, x2, y2 = self._selected_crop_box
         cropped_bgr = self._captured_bgr[y1:y2, x1:x2]
 
@@ -357,15 +433,16 @@ class TileRegisterWindow(tk.Toplevel):
 
         try:
             self.templates_dir.mkdir(parents=True, exist_ok=True)
-            save_path = self.templates_dir / f"{tile.code}.png"
+            save_path = self.templates_dir / f"{code}.png"
             save_path.write_bytes(encoded.tobytes())
         except OSError as exc:
             messagebox.showerror("保存エラー", f"画像の保存に失敗しました：\n{exc}", parent=self)
             return
 
         self._refresh_tile_list(keep_index=list_index)
+        self._show_registered_preview(list_index)
         self.status_label.config(
-            text=f"「{tile.label}」を保存しました！ 続けて別の牌を囲んで登録できます。",
+            text=f"「{label}」を保存しました！ 続けて別の画像を囲んで登録できます。",
             fg="#26a269",
         )
         if self.on_saved_callback is not None:
@@ -374,19 +451,19 @@ class TileRegisterWindow(tk.Toplevel):
     def _delete_selected_tile(self) -> None:
         selection = self.tile_listbox.curselection()
         if not selection:
-            messagebox.showwarning("牌の種類が未選択です", "右側の一覧から消したい牌の種類を選んでください。", parent=self)
+            messagebox.showwarning("種類が未選択です", "右側の一覧から消したい種類を選んでください。", parent=self)
             return
 
         list_index = int(selection[0])
-        tile = ALL_TILES[list_index]
-        target_path = self.templates_dir / f"{tile.code}.png"
+        code, label = REGISTER_ITEMS[list_index]
+        target_path = self.templates_dir / f"{code}.png"
         if not target_path.exists():
-            messagebox.showinfo("登録されていません", f"「{tile.label}」はまだ登録されていません。", parent=self)
+            messagebox.showinfo("登録されていません", f"「{label}」はまだ登録されていません。", parent=self)
             return
 
         ok = messagebox.askyesno(
             "登録を消す確認",
-            f"「{tile.label}」の登録画像を消しますか？",
+            f"「{label}」の登録画像を消しますか？",
             parent=self,
         )
         if not ok:
@@ -399,8 +476,9 @@ class TileRegisterWindow(tk.Toplevel):
             return
 
         self._refresh_tile_list(keep_index=list_index)
+        self._show_registered_preview(list_index)
         self.status_label.config(
-            text=f"「{tile.label}」の登録画像を消しました。",
+            text=f"「{label}」の登録画像を消しました。",
             fg="#1a5fb4",
         )
         if self.on_saved_callback is not None:
