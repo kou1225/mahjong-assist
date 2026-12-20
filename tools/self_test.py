@@ -192,7 +192,7 @@ def check_v6():
     img, boxes = synth.screen(hand, seed=3)
     cap = CapturedScreen(img, 0, 0, img.shape[1], img.shape[0])
 
-    def fake_ai(_cap, _model, conf_threshold=0.22, search_region=None):
+    def fake_ai(_cap, _model, conf_threshold=0.22, search_region=None, use_band_hint=False):
         tiles = [DetectedTile(c if i % 2 else "1z", x, y, synth.TW, synth.TH, 0.6)
                  for i, (c, x, y) in enumerate(boxes)]
         return ai.HandReading(tiles=tiles, scale=1.0, all_found=tiles)
@@ -210,7 +210,7 @@ def check_v6():
                   [t.code for t in r.tiles])
 
             # AIが途中・両端の牌を見落としても、登録画像で補う
-            def fake_miss(_cap, _model, conf_threshold=0.22, search_region=None):
+            def fake_miss(_cap, _model, conf_threshold=0.22, search_region=None, use_band_hint=False):
                 tiles = [DetectedTile(c, x, y, synth.TW, synth.TH, 0.6)
                          for i, (c, x, y) in enumerate(boxes) if i not in (0, 6, 13)]
                 return ai.HandReading(tiles=tiles, scale=1.0, all_found=tiles)

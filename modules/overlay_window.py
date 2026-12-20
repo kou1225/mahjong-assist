@@ -227,6 +227,9 @@ class CallBannerOverlay:
         )
         self._title_label.pack(fill="x")
 
+        self._title_row = tk.Frame(self._inner, bg=BANNER_BG)
+        self._title_seg_labels: list[tk.Label] = []
+
         self._sub_label = tk.Label(
             self._inner,
             text="",
@@ -261,31 +264,70 @@ class CallBannerOverlay:
         min_x: int = 8,
         min_y: int = 8,
         emphasized: bool = False,
+        title_segments: Optional[list[tuple[str, str]]] = None,
     ) -> tuple[int, int, int, int]:
         """半透明の小ラベルを表示して、実際の表示位置 (x, y, width, height) を返す。"""
+        title_font = ("Meiryo UI", 15, "bold") if emphasized else ("Meiryo UI", 11, "bold")
         if emphasized:
             self._border.configure(bg=accent_color, padx=4, pady=4)
             self._inner.configure(padx=14, pady=8)
-            self._title_label.configure(font=("Meiryo UI", 15, "bold"))
+            self._title_label.configure(font=title_font)
             self._sub_label.configure(font=("Meiryo UI", 10))
             if sys.platform == "win32":
                 self._window.attributes("-alpha", 0.95)
         else:
             self._border.configure(bg=accent_color, padx=2, pady=2)
             self._inner.configure(padx=10, pady=5)
-            self._title_label.configure(font=("Meiryo UI", 11, "bold"))
+            self._title_label.configure(font=title_font)
             self._sub_label.configure(font=("Meiryo UI", 9))
             if sys.platform == "win32":
                 self._window.attributes("-alpha", BANNER_ALPHA)
 
         self._title_label.configure(text=title)
+        for seg_label in self._title_seg_labels:
+            seg_label.destroy()
+        self._title_seg_labels.clear()
+
+        sub_packed = bool(self._sub_label.winfo_manager())
         if subtitle:
             self._sub_label.configure(text=subtitle)
-            if not self._sub_label.winfo_manager():
+            if not sub_packed:
                 self._sub_label.pack(fill="x", pady=(2, 0))
+                sub_packed = True
         else:
-            if self._sub_label.winfo_manager():
+            if sub_packed:
                 self._sub_label.pack_forget()
+                sub_packed = False
+
+        if title_segments:
+            if self._title_label.winfo_manager():
+                self._title_label.pack_forget()
+            for seg_text, seg_color in title_segments:
+                lbl = tk.Label(
+                    self._title_row,
+                    text=seg_text,
+                    bg=BANNER_BG,
+                    fg=seg_color,
+                    font=title_font,
+                    anchor="w",
+                    justify="left",
+                )
+                lbl.pack(side="left")
+                self._title_seg_labels.append(lbl)
+            if not self._title_row.winfo_manager():
+                if sub_packed:
+                    self._title_row.pack(fill="x", before=self._sub_label)
+                else:
+                    self._title_row.pack(fill="x")
+        else:
+            if self._title_row.winfo_manager():
+                self._title_row.pack_forget()
+            self._title_label.configure(fg="#ffffff")
+            if not self._title_label.winfo_manager():
+                if sub_packed:
+                    self._title_label.pack(fill="x", before=self._sub_label)
+                else:
+                    self._title_label.pack(fill="x")
 
         self._window.update_idletasks()
         win_w = max(1, self._window.winfo_reqwidth())

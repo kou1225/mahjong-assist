@@ -13,6 +13,7 @@ import numpy as np
 
 from modules.ai_recognizer import (
     DEFAULT_MODEL_NAME,
+    clear_ai_band_hint,
     recognize_hand_ai,
     recognize_hand_hybrid,
     resolve_model_path,
@@ -65,8 +66,13 @@ MODE_HYBRID = "hybrid"
 MODE_AI = "ai"
 MODE_TEMPLATE = "template"
 
-AUTO_SCAN_INTERVAL_MS = 1500
-CALL_BUTTON_CHECK_INTERVAL_MS = 500
+KAN_TEXT_COLOR = "#e61980"
+BANNER_PON_TEXT = "#62a0ea"
+BANNER_CHI_TEXT = "#57e389"
+BANNER_KAN_TEXT = "#ff69b4"
+
+AUTO_SCAN_INTERVAL_MS = 450
+CALL_BUTTON_CHECK_INTERVAL_MS = 350
 PIXEL_DIFF_THRESHOLD = 15
 FRAME_CHANGE_RATIO_THRESHOLD = 0.002  # 0.2%以上のピクセルが変わったら再読み取りする
 
@@ -78,7 +84,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v7"
+APP_VERSION = "v8"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -287,9 +293,12 @@ class MahjongAssistApp:
         headline_frame = tk.LabelFrame(self.root, text="今のおすすめ", padx=10, pady=6)
         headline_frame.pack(fill="x", padx=10, pady=(0, 6))
 
+        self._headline_slot = tk.Frame(headline_frame)
+        self._headline_slot.pack(fill="x")
+
         self.headline_text = tk.StringVar(value="まだ読み取っていません")
         self.headline_label = tk.Label(
-            headline_frame,
+            self._headline_slot,
             textvariable=self.headline_text,
             fg="#1f2328",
             font=("Meiryo UI", 14, "bold"),
@@ -297,6 +306,9 @@ class MahjongAssistApp:
             justify="left",
         )
         self.headline_label.pack(fill="x")
+
+        self._headline_multi_frame = tk.Frame(self._headline_slot)
+        self._headline_seg_labels: list[tk.Label] = []
 
         self.summary_text = tk.StringVar(value="")
         self.summary_label = tk.Label(
@@ -327,6 +339,7 @@ class MahjongAssistApp:
         self._content.bind("<Configure>", self._on_content_configure)
         self._scroll_canvas.bind("<Configure>", self._on_canvas_configure)
         self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.root.bind_class("TCombobox", "<MouseWheel>", self._on_combobox_mousewheel)
 
         # ゲームごとの切りかえ（牌画像・鳴きボタン・読み取り範囲をゲーム別に保存）
         game_frame = tk.Frame(self._content, pady=2)
@@ -377,7 +390,7 @@ class MahjongAssistApp:
             textvariable=self.target_yaku_var,
             values=[label for _code, label in TARGET_YAKU_CHOICES],
             state="readonly",
-            width=28,
+            width=31,
         )
         self.target_yaku_combo.pack(side="left")
         self.target_yaku_combo.bind("<<ComboboxSelected>>", self._on_target_yaku_changed)
@@ -426,7 +439,7 @@ class MahjongAssistApp:
 
         self.auto_check = tk.Checkbutton(
             auto_row,
-            text="自動で読み込む（約1.5秒ごと）",
+            text="自動で読み込む（約0.5秒ごと）",
             variable=self.auto_scan_var,
             command=self._on_toggle_auto_scan,
         )
@@ -551,6 +564,17 @@ class MahjongAssistApp:
         available = width - 40  # 枠線・余白・スクロールバーの分
         return max(2, min(7, available // max(1, self._slot_width_px)))
 
+    def _on_combobox_mousewheel(self, event: tk.Event) -> str:
+        """ドロップダウン上でホイールを回しても勝手に値が変わらないようにする。"""
+        try:
+            if event.widget.winfo_toplevel() is self.root:
+                delta = int(-1 * (event.delta / 120)) if event.delta else 0
+                if delta != 0:
+                    self._scroll_canvas.yview_scroll(delta, "units")
+        except tk.TclError:
+            pass
+        return "break"
+
     def _on_mousewheel(self, event: tk.Event) -> None:
         # 子ウィンドウやドロップダウン以外のときだけメイン画面をスクロールする
         try:
@@ -587,6 +611,41 @@ class MahjongAssistApp:
         elif not self.call_assist_var.get():
             self._hide_overlay()
 
+    def _set_headline(
+        self,
+        text: str,
+        fg: str = "#1f2328",
+        segments: Optional[list[tuple[str, str]]] = None,
+    ) -> None:
+        """メイン見出しを更新する（複数色指定時は色分けラベルで並べる）。"""
+        self.headline_text.set(text)
+        self.headline_label.config(fg=fg)
+        for seg_label in self._headline_seg_labels:
+            seg_label.destroy()
+        self._headline_seg_labels.clear()
+
+        if segments and len(segments) > 1:
+            if self.headline_label.winfo_manager():
+                self.headline_label.pack_forget()
+            for seg_text, seg_fg in segments:
+                lbl = tk.Label(
+                    self._headline_multi_frame,
+                    text=seg_text,
+                    fg=seg_fg,
+                    font=("Meiryo UI", 14, "bold"),
+                    anchor="w",
+                    justify="left",
+                )
+                lbl.pack(side="left")
+                self._headline_seg_labels.append(lbl)
+            if not self._headline_multi_frame.winfo_manager():
+                self._headline_multi_frame.pack(fill="x")
+        else:
+            if self._headline_multi_frame.winfo_manager():
+                self._headline_multi_frame.pack_forget()
+            if not self.headline_label.winfo_manager():
+                self.headline_label.pack(fill="x")
+
     def _show_call_assist_disabled(self, count: int) -> None:
         self._last_call_analysis = None
         self._last_call_codes = []
@@ -595,8 +654,7 @@ class MahjongAssistApp:
         self._last_discard_analysis = None
         self._last_discard_codes = []
         self._last_discard_rects = []
-        self.headline_label.config(fg="#1f2328")
-        self.headline_text.set("鳴きの補助はOFFです（ツモ待ち）")
+        self._set_headline("鳴きの補助はOFFです（ツモ待ち）", fg="#1f2328")
         self.summary_text.set(
             f"今の手牌は {count} 枚です。牌を1枚引いて {count + 1} 枚になると切る牌を計算します。\n"
             "（ポン・チー・カンの案内を出したいときは「鳴きの補助」にチェックを入れてください）"
@@ -627,6 +685,7 @@ class MahjongAssistApp:
         self.scan_region_path = profile.scan_region_path
         self.scan_region = load_scan_region(self.scan_region_path)
         self._last_frame_bgr = None
+        clear_ai_band_hint()
         self._last_call_analysis = None
         self._last_call_codes = []
         self._last_call_rects = []
@@ -757,32 +816,27 @@ class MahjongAssistApp:
         mode = self.mode_var.get()
         if mode == MODE_HYBRID:
             if self.model_path is None:
-                self.headline_label.config(fg="#c01c28")
-                self.headline_text.set("AIモデルが見つかりません")
+                self._set_headline("AIモデルが見つかりません", fg="#c01c28")
                 self.summary_text.set("models フォルダに ONNX モデルを置くか、「登録した画像で読む」を選んでください。")
             else:
-                self.headline_label.config(fg="#1f2328")
-                self.headline_text.set("ハイブリッド（AI＋登録画像）を選んでいます")
+                self._set_headline("ハイブリッド（AI＋登録画像）を選んでいます", fg="#1f2328")
                 self.summary_text.set(
                     "AIで素早く場所を見つけ、登録した画像がある牌は正確に判定します。"
                     "（登録0枚でもそのまま動きます）"
                 )
         elif mode == MODE_AI:
             if self.model_path is None:
-                self.headline_label.config(fg="#c01c28")
-                self.headline_text.set("AIモデルが見つかりません")
+                self._set_headline("AIモデルが見つかりません", fg="#c01c28")
                 self.summary_text.set("models フォルダに ONNX モデルを置くか、「登録した画像で読む」を選んでください。")
             else:
-                self.headline_label.config(fg="#1f2328")
-                self.headline_text.set("AIで読む（登録なし）を選んでいます")
+                self._set_headline("AIで読む（登録なし）を選んでいます", fg="#1f2328")
                 self.summary_text.set(
                     "練習用ゲーム画面を開いて「画面を読み取って計算する」を押してください。"
                     "（手牌の範囲を設定すると精度が上がります）"
                 )
         else:
             has_templates = self._has_tile_templates()
-            self.headline_label.config(fg="#1f2328")
-            self.headline_text.set("登録した画像で読むを選んでいます")
+            self._set_headline("登録した画像で読むを選んでいます", fg="#1f2328")
             if has_templates:
                 self.summary_text.set("練習用ゲーム画面を開いて「画面を読み取って計算する」を押してください。")
             else:
@@ -892,7 +946,7 @@ class MahjongAssistApp:
             self.overlay.hide()
             self.call_overlay.hide()
             self.call_banner.hide()
-            self.root.after(120, self._run_auto_capture_and_read)
+            self.root.after(60, self._run_auto_capture_and_read)
         else:
             self._start_background_reading(peek)
 
@@ -964,6 +1018,7 @@ class MahjongAssistApp:
     def _on_region_changed(self, region: Optional[tuple[int, int, int, int]]) -> None:
         self.scan_region = region
         self._last_frame_bgr = None
+        clear_ai_band_hint()
         if self.register_window is not None:
             try:
                 if self.register_window.winfo_exists():
@@ -992,7 +1047,7 @@ class MahjongAssistApp:
         if self._region_was_shown and self.region_window is not None:
             self.region_window.withdraw()
         self.root.withdraw()
-        self.root.after(300, self._do_scan_and_calculate)
+        self.root.after(180, self._do_scan_and_calculate)
 
     @staticmethod
     def _sub_window_shown(win: Optional[tk.Toplevel]) -> bool:
@@ -1029,8 +1084,7 @@ class MahjongAssistApp:
 
         if error_text is not None or captured is None:
             self.scan_btn.config(state="normal")
-            self.headline_label.config(fg="#c01c28")
-            self.headline_text.set("画面の取り込みに失敗しました")
+            self._set_headline("画面の取り込みに失敗しました", fg="#c01c28")
             self.summary_text.set(error_text or "")
             return
 
@@ -1052,8 +1106,7 @@ class MahjongAssistApp:
         templates_dir = self.templates_dir
 
         if show_progress_text:
-            self.headline_label.config(fg="#1a5fb4")
-            self.headline_text.set("読み取り中…")
+            self._set_headline("読み取り中…", fg="#1a5fb4")
             if mode == MODE_HYBRID:
                 self.summary_text.set("ハイブリッド（AI＋登録画像）で牌を読み取っています…")
             elif mode == MODE_AI:
@@ -1076,6 +1129,7 @@ class MahjongAssistApp:
                         model_path,
                         templates_dir,
                         search_region=region,
+                        use_band_hint=True,
                     )
                 elif mode == MODE_AI:
                     if model_path is None:
@@ -1084,6 +1138,7 @@ class MahjongAssistApp:
                         captured,
                         model_path,
                         search_region=region,
+                        use_band_hint=True,
                     )
                 else:
                     result_box["reading"] = recognize_hand(
@@ -1107,14 +1162,13 @@ class MahjongAssistApp:
         if not self.root.winfo_exists():
             return
         if worker.is_alive():
-            self.root.after(100, self._wait_for_reading, worker, result_box)
+            self.root.after(20, self._wait_for_reading, worker, result_box)
             return
 
         self._is_reading = False
         self.scan_btn.config(state="normal")
         if "error" in result_box:
-            self.headline_label.config(fg="#c01c28")
-            self.headline_text.set("画面の読み取りに失敗しました")
+            self._set_headline("画面の読み取りに失敗しました", fg="#c01c28")
             self.summary_text.set(str(result_box["error"]))
         else:
             reading = result_box.get("reading")
@@ -1192,8 +1246,7 @@ class MahjongAssistApp:
             self._last_discard_codes = []
             self._last_discard_rects = []
             self._reading_notes = []
-            self.headline_label.config(fg="#c01c28")
-            self.headline_text.set("牌が見つかりませんでした")
+            self._set_headline("牌が見つかりませんでした", fg="#c01c28")
             if self.mode_var.get() in (MODE_HYBRID, MODE_AI):
                 self.summary_text.set(
                     "・ゲームの画面がメインのモニターに映っているか\n"
@@ -1523,12 +1576,20 @@ class MahjongAssistApp:
             if pon_ok and chi_ok:
                 title = f"ポン：{pon_names} ／ チー：{chi_names} OK！（それ以外はスルー）"
                 accent = PON_BORDER_COLOR
+                title_segments = [
+                    (f"ポン：{pon_names}", BANNER_PON_TEXT),
+                    (" ／ ", "#cccccc"),
+                    (f"チー：{chi_names}", BANNER_CHI_TEXT),
+                    (" OK！（それ以外はスルー）", "#ffffff"),
+                ]
             elif pon_ok:
                 title = f"{pon_names}ならポンOK！（それ以外はスルー）"
                 accent = PON_BORDER_COLOR
+                title_segments = [(title, BANNER_PON_TEXT)]
             else:
                 title = f"{chi_names}ならチーOK！（それ以外はスルー）"
                 accent = CHI_BORDER_COLOR
+                title_segments = [(title, BANNER_CHI_TEXT)]
 
             first_opt = pon_ok[0] if pon_ok else chi_ok[0]
             first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
@@ -1544,6 +1605,7 @@ class MahjongAssistApp:
                 min_x=min_x,
                 min_y=min_y,
                 emphasized=True,
+                title_segments=title_segments,
             )
             return
 
@@ -1578,12 +1640,19 @@ class MahjongAssistApp:
         if pon and chi:
             title = f"ポン：{pon_names} ／ チー：{chi_names}"
             accent = PON_BORDER_COLOR
+            title_segments = [
+                (f"ポン：{pon_names}", BANNER_PON_TEXT),
+                (" ／ ", "#cccccc"),
+                (f"チー：{chi_names}", BANNER_CHI_TEXT),
+            ]
         elif pon:
             title = f"ポンしてよい牌：{pon_names}"
             accent = PON_BORDER_COLOR
+            title_segments = [(title, BANNER_PON_TEXT)]
         else:
             title = f"チーしてよい牌（左から）：{chi_names}"
             accent = CHI_BORDER_COLOR
+            title_segments = [(title, BANNER_CHI_TEXT)]
 
         first_opt = pon[0] if pon else chi[0]
         first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
@@ -1599,6 +1668,7 @@ class MahjongAssistApp:
             min_x=min_x,
             min_y=min_y,
             emphasized=False,
+            title_segments=title_segments,
         )
 
     def _show_call_analysis(
@@ -1613,8 +1683,7 @@ class MahjongAssistApp:
             self._last_call_codes = []
             self._last_call_rects = []
             self._last_call_buttons = CallButtonsDetected()
-            self.headline_label.config(fg="#c01c28")
-            self.headline_text.set("手牌を直してから再計算してください")
+            self._set_headline("手牌を直してから再計算してください", fg="#c01c28")
             self.summary_text.set(analysis.error_message)
             self.detail_text.set("\n".join(self._reading_notes))
             return
@@ -1629,8 +1698,7 @@ class MahjongAssistApp:
         self._last_discard_rects = []
 
         if analysis.current_shanten <= 0:
-            self.headline_label.config(fg="#26a269")
-            self.headline_text.set("テンパイ中（鳴かずに上がり待ちがおすすめ）")
+            self._set_headline("テンパイ中（鳴かずに上がり待ちがおすすめ）", fg="#26a269")
             summary_lines = [f"今の状態：{_format_shanten(analysis.current_shanten)}"]
             if analysis.winning_tiles:
                 waits = "・".join(index_34_to_label(w).split("（")[0] for w in analysis.winning_tiles[:6])
@@ -1646,24 +1714,23 @@ class MahjongAssistApp:
         pon = analysis.pon_options
         chi = analysis.chi_options
         if not pon and not chi:
-            self.headline_label.config(fg="#1f2328")
             target_yaku = self._current_target_yaku()
             if analysis.is_closed and target_yaku == TARGET_YAKU_RIICHI:
-                self.headline_text.set("リーチ狙い中（鳴かずにツモ待ち）")
+                self._set_headline("リーチ狙い中（鳴かずにツモ待ち）", fg="#1f2328")
                 self.summary_text.set(
                     f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
                     "リーチ狙いのため、ポン・チー・カンはせず牌を引いて進めます。"
                     "（読み取りもれは「牌を1枚追加する」で足せます）"
                 )
             elif analysis.is_closed and target_yaku in (TARGET_YAKU_CHIITOI, TARGET_YAKU_KOKUSHI):
-                self.headline_text.set("鳴かずにツモ待ち（指定役狙い中）")
+                self._set_headline("鳴かずにツモ待ち（指定役狙い中）", fg="#1f2328")
                 self.summary_text.set(
                     f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
                     "この役は鳴くと作れないため、牌を引いて進めます。"
                     "（読み取りもれは「牌を1枚追加する」で足せます）"
                 )
             else:
-                self.headline_text.set("今は鳴かないのがおすすめ")
+                self._set_headline("今は鳴かないのがおすすめ", fg="#1f2328")
                 self.summary_text.set(
                     f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
                     "鳴くと役なしになりやすいため、牌を引いて（ツモして）進めるのがおすすめです。"
@@ -1677,10 +1744,20 @@ class MahjongAssistApp:
         chi_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in chi[:3])
         if pon and chi:
             headline = f"ポン：{pon_names} ／ チー：{chi_names}"
+            headline_fg = PON_BORDER_COLOR
+            headline_segments = [
+                (f"ポン：{pon_names}", PON_BORDER_COLOR),
+                (" ／ ", "#555555"),
+                (f"チー：{chi_names}", CHI_BORDER_COLOR),
+            ]
         elif pon:
             headline = f"ポンしてよい牌：{pon_names}"
+            headline_fg = PON_BORDER_COLOR
+            headline_segments = None
         else:
             headline = f"チーしてよい牌（左から）：{chi_names}"
+            headline_fg = CHI_BORDER_COLOR
+            headline_segments = None
 
         summary_lines = [f"今の状態：{_format_shanten(analysis.current_shanten)}（相手の番の目安）"]
         if pon:
@@ -1690,8 +1767,7 @@ class MahjongAssistApp:
             summary_lines.append("【チーしてよい牌（左の人から）】")
             summary_lines.extend(self._format_call_line(o) for o in chi[:2])
 
-        self.headline_label.config(fg="#1a5fb4")
-        self.headline_text.set(headline)
+        self._set_headline(headline, fg=headline_fg, segments=headline_segments)
         self.summary_text.set("\n".join(summary_lines))
         self._update_call_banner(analysis, active_codes, active_rects, btns)
 
@@ -1772,8 +1848,9 @@ class MahjongAssistApp:
             else:
                 self._last_blue_rects = []
                 self.call_overlay.hide()
+            kan_title = f"{names}はカンOK！" if buttons.has_kan else f"{names}はカンしてOK"
             self.call_banner.show_message(
-                title=f"{names}はカンOK！" if buttons.has_kan else f"{names}はカンしてOK",
+                title=kan_title,
                 subtitle=ankan_ok[0].reason,
                 accent_color=KAN_BORDER_COLOR,
                 anchor_x=anchor_x,
@@ -1782,6 +1859,7 @@ class MahjongAssistApp:
                 min_x=min_x,
                 min_y=min_y,
                 emphasized=buttons.has_kan,
+                title_segments=[(kan_title, BANNER_KAN_TEXT)],
             )
             return extra_lines
 
@@ -1852,8 +1930,7 @@ class MahjongAssistApp:
             self._last_discard_analysis = None
             self._last_discard_codes = []
             self._last_discard_rects = []
-            self.headline_label.config(fg="#c01c28")
-            self.headline_text.set("手牌を直してから再計算してください")
+            self._set_headline("手牌を直してから再計算してください", fg="#c01c28")
             self.summary_text.set(analysis.error_message)
             self.detail_text.set("\n".join(self._reading_notes))
             return
@@ -1862,8 +1939,7 @@ class MahjongAssistApp:
             self._last_discard_analysis = None
             self._last_discard_codes = []
             self._last_discard_rects = []
-            self.headline_label.config(fg="#26a269")
-            self.headline_text.set("すでに上がり（和了）の形です！")
+            self._set_headline("すでに上がり（和了）の形です！", fg="#26a269")
             self.summary_text.set("今の状態：上がり（和了）")
             self.detail_text.set("\n".join(self._reading_notes))
             return
@@ -1873,8 +1949,7 @@ class MahjongAssistApp:
             self._last_discard_analysis = None
             self._last_discard_codes = []
             self._last_discard_rects = []
-            self.headline_label.config(fg="#1f2328")
-            self.headline_text.set("おすすめの切る牌が見つかりませんでした")
+            self._set_headline("おすすめの切る牌が見つかりませんでした", fg="#1f2328")
             self.summary_text.set("")
             self.detail_text.set("\n".join(self._reading_notes))
             return
@@ -1894,10 +1969,25 @@ class MahjongAssistApp:
         else:
             useful_text = "なし"
 
-        # 「今切るべき牌」は赤文字・太字で一番上の目立つ位置に表示する
-        self.headline_label.config(fg="#d00000")
+        extra_lines = self._update_discard_overlays(analysis, codes, active_rects, btns)
+
+        # 「今切るべき牌」は赤文字・太字で一番上の目立つ位置に表示する（カンOKがあるときはピンクで並記）
         advice_suffix = f"（{analysis.advice_headline}）" if analysis.advice_headline else ""
-        self.headline_text.set(f"今切るべき牌：{code_to_label(best.tile_code)}{advice_suffix}")
+        discard_title = f"今切るべき牌：{code_to_label(best.tile_code)}{advice_suffix}"
+        if extra_lines and extra_lines[0].startswith("カンOK："):
+            kan_tag = extra_lines[0].split("（")[0]
+            self._set_headline(
+                f"{discard_title} ／ {kan_tag}",
+                fg="#d00000",
+                segments=[
+                    (discard_title, "#d00000"),
+                    (" ／ ", "#555555"),
+                    (kan_tag, KAN_TEXT_COLOR),
+                ],
+            )
+        else:
+            self._set_headline(discard_title, fg="#d00000")
+
         summary_lines = [f"今の状態：{_format_shanten(analysis.current_shanten)}"]
         if analysis.strategy_note:
             summary_lines.append(analysis.strategy_note)
@@ -1905,8 +1995,6 @@ class MahjongAssistApp:
             f"切ったあと：{_format_shanten(best.shanten_after)} ／ "
             f"手が進む牌（受け入れ）：{best.ukeire_count}枚（{useful_text}）"
         )
-
-        extra_lines = self._update_discard_overlays(analysis, codes, active_rects, btns)
         summary_lines.extend(extra_lines)
         self.summary_text.set("\n".join(summary_lines))
 

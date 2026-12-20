@@ -11,6 +11,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 from typing import Optional
 
 import cv2
@@ -834,7 +835,40 @@ def has_registered_call_buttons(templates_dir: Path) -> bool:
     return any((templates_dir / f"{code}.png").is_file() for code, _label in CALL_BUTTON_ITEMS)
 
 
-def _match_button_image(screen_bgr: np.ndarray, tpl_bgr: np.ndarray, threshold: float) -> bool:
+_button_tpl_cache_lock = threading.Lock()
+_button_tpl_cache: dict[Path, tuple[int, int, np.ndarray]] = {}
+
+
+def _load_button_template(path: Path) -> Optional[np.ndarray]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    resolved = path.resolve()
+    with _button_tpl_cache_lock:
+        cached = _button_tpl_cache.get(resolved)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    try:
+        raw_bytes = resolved.read_bytes()
+        if not raw_bytes:
+            return None
+        tpl = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+    if tpl is None:
+        return None
+    with _button_tpl_cache_lock:
+        _button_tpl_cache[resolved] = (st.st_mtime_ns, st.st_size, tpl)
+    return tpl
+
+
+def _match_button_image(
+    screen_bgr: np.ndarray,
+    tpl_bgr: np.ndarray,
+    threshold: float,
+    small_scr: Optional[np.ndarray] = None,
+) -> bool:
     scr_h, scr_w = screen_bgr.shape[:2]
     tpl_h, tpl_w = tpl_bgr.shape[:2]
     if tpl_h == 0 or tpl_w == 0 or tpl_h > scr_h or tpl_w > scr_w:
@@ -842,14 +876,18 @@ def _match_button_image(screen_bgr: np.ndarray, tpl_bgr: np.ndarray, threshold: 
 
     # 高速化のため、ボタン画像が十分大きいときは 0.5 倍に縮小して照合する
     if min(tpl_h, tpl_w) >= 32 and scr_h >= 64 and scr_w >= 64:
-        small_scr = cv2.resize(screen_bgr, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        scr_half = (
+            small_scr
+            if small_scr is not None
+            else cv2.resize(screen_bgr, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        )
         small_tpl = cv2.resize(
             tpl_bgr,
             (max(1, tpl_w // 2), max(1, tpl_h // 2)),
             interpolation=cv2.INTER_AREA,
         )
-        if small_tpl.shape[0] <= small_scr.shape[0] and small_tpl.shape[1] <= small_scr.shape[1]:
-            res = cv2.matchTemplate(small_scr, small_tpl, cv2.TM_CCOEFF_NORMED)
+        if small_tpl.shape[0] <= scr_half.shape[0] and small_tpl.shape[1] <= scr_half.shape[1]:
+            res = cv2.matchTemplate(scr_half, small_tpl, cv2.TM_CCOEFF_NORMED)
             _min_v, max_v, _min_l, _max_l = cv2.minMaxLoc(res)
             if max_v >= threshold:
                 return True
@@ -877,20 +915,19 @@ def detect_call_buttons(
         BUTTON_RIICHI_CODE: False,
         BUTTON_RON_CODE: False,
     }
+    scr = captured.image_bgr
+    small_scr: Optional[np.ndarray] = None
+    if scr.shape[0] >= 64 and scr.shape[1] >= 64:
+        small_scr = cv2.resize(scr, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+
     for code, _label in CALL_BUTTON_ITEMS:
         path = templates_dir / f"{code}.png"
         if not path.is_file():
             continue
-        try:
-            raw_bytes = path.read_bytes()
-            if not raw_bytes:
-                continue
-            tpl = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-        except Exception:
-            tpl = None
+        tpl = _load_button_template(path)
         if tpl is None:
             continue
-        flags[code] = _match_button_image(captured.image_bgr, tpl, threshold)
+        flags[code] = _match_button_image(scr, tpl, threshold, small_scr=small_scr)
 
     return CallButtonsDetected(
         has_pon=flags[BUTTON_PON_CODE],

@@ -5,8 +5,11 @@ nikmomo/Mahjong-YOLO（Ultralytics YOLOv11n ベース・AGPL-3.0）の ONNX モ�
 """
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import sys
+import threading
 from typing import Optional
 
 import cv2
@@ -27,7 +30,37 @@ DEFAULT_MODEL_NAME = "mahjong-yolon-best.onnx"
 # 範囲指定時に手牌の枚数が足りないとき、少しだけゆるめて再確認するしきい値
 REGION_FALLBACK_CONF = 0.14
 HYBRID_TEMPLATE_THRESHOLD = 0.85
+HYBRID_FAST_ACCEPT = 0.96
+HYBRID_LOW_AI_CONF = 0.60
+HYBRID_LOW_AI_TEMPLATE_THRESHOLD = 0.78
+HYBRID_GAP_MIN_THRESHOLD = 0.80
+_RED_FIVE_PAIRS = {
+    "0m": "5m",
+    "5m": "0m",
+    "0p": "5p",
+    "5p": "0p",
+    "0s": "5s",
+    "5s": "0s",
+}
 _VALID_HAND_COUNTS = (2, 4, 5, 7, 8, 10, 11, 13, 14)
+
+# 初回だけ読み込んで使い回すキャッシュ・並列プール
+_session_cache: dict[Path, tuple[ort.InferenceSession, list[str], int]] = {}
+_hybrid_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+_hybrid_tpl_cache_lock = threading.Lock()
+_hybrid_tpl_cache: dict[
+    tuple[Path, tuple[tuple[str, int, int], ...], tuple[float, ...]],
+    list[dict[str, np.ndarray]],
+] = {}
+_last_hand_band_lock = threading.Lock()
+_last_hand_band: Optional[tuple[int, int, tuple[int, int, int, int]]] = None
+
+
+def clear_ai_band_hint() -> None:
+    """前回見つけた手牌の位置ヒントをクリアする（ゲーム切り替え・範囲変更時）。"""
+    global _last_hand_band
+    with _last_hand_band_lock:
+        _last_hand_band = None
 
 # メタデータからクラス名が読めないときの保険（models/nano/mahjong-yolon-best.onnx と同じ順）
 FALLBACK_CLASS_NAMES: list[str] = [
@@ -39,9 +72,6 @@ FALLBACK_CLASS_NAMES: list[str] = [
 ]
 
 # 初回だけ読み込んで使い回すキャッシュ
-_session_cache: dict[Path, tuple[ort.InferenceSession, list[str], int]] = {}
-
-
 def resolve_model_path(base_dir: Path, model_name: str = DEFAULT_MODEL_NAME) -> Optional[Path]:
     """ONNXモデルの場所を探す（PyInstallerのexe実行にも対応）。"""
     candidates: list[Path] = []
@@ -66,7 +96,11 @@ def _load_session(model_path: Path) -> tuple[ort.InferenceSession, list[str], in
     # CPUだけで動かす（GPU環境や外部通信は一切使わない）
     # 日本語を含むパスでも安定するよう bytes で読み込む
     model_bytes = resolved.read_bytes()
-    session = ort.InferenceSession(model_bytes, providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.inter_op_num_threads = 1
+    opts.intra_op_num_threads = min(4, os.cpu_count() or 4)
+    session = ort.InferenceSession(model_bytes, sess_options=opts, providers=["CPUExecutionProvider"])
 
     meta = session.get_modelmeta().custom_metadata_map or {}
     class_names = list(FALLBACK_CLASS_NAMES)
@@ -386,6 +420,7 @@ def recognize_hand_ai(
     model_path: Path,
     conf_threshold: float = 0.22,
     search_region: Optional[tuple[int, int, int, int]] = None,
+    use_band_hint: bool = False,
 ) -> HandReading:
     """取り込んだ画面から、AI（ONNXモデル）で手牌を読み取る。
 
@@ -395,7 +430,9 @@ def recognize_hand_ai(
         conf_threshold: 検出スコアの下限（0.0〜1.0）。
         search_region: ユーザーが設定した読み取り範囲 (x, y, width, height)。
             省略時は画面全体を調べたあと、見つけた手牌の列を自動で拡大して読み直す。
+        use_band_hint: True のときは前回見つけた手牌の帯を優先して1回で読み取る。
     """
+    global _last_hand_band
     session, class_names, imgsz = _load_session(model_path)
 
     image = captured.image_bgr
@@ -416,6 +453,36 @@ def recognize_hand_ai(
             conf_threshold,
             prefer_bottom=False,
         )
+
+    # 高速パス：前回の手牌帯で欠け・見切れなく読めたら1回の推論だけで返す
+    if use_band_hint:
+        with _last_hand_band_lock:
+            cached_band = _last_hand_band
+        if cached_band is not None and cached_band[0] == img_w and cached_band[1] == img_h:
+            bx, by, bw, bh = cached_band[2]
+            hint_res = _recognize_on_region(
+                session,
+                class_names,
+                imgsz,
+                image,
+                base_x,
+                base_y,
+                (bx, by, bw, bh),
+                conf_threshold,
+                prefer_bottom=True,
+            )
+            if (
+                4 <= len(hint_res.tiles) <= 14
+                and len(hint_res.tiles) in _VALID_HAND_COUNTS
+                and not _has_internal_gap(hint_res.tiles)
+            ):
+                mw_h = float(np.median([t.width for t in hint_res.tiles]))
+                min_lx = min(t.x - base_x for t in hint_res.tiles)
+                max_rx = max(t.x - base_x + t.width for t in hint_res.tiles)
+                left_ok = bx == 0 or (min_lx - bx) >= mw_h * 0.8
+                right_ok = (bx + bw) >= img_w or ((bx + bw) - max_rx) >= mw_h * 0.8
+                if left_ok and right_ok:
+                    return hint_res
 
     # 範囲未指定時：まず画面全体を読み、AI向けの列選択で捨て牌・2重検出・鳴き牌を外す
     found_full = _detect_on_crop(session, class_names, imgsz, image, conf_threshold)
@@ -453,8 +520,8 @@ def recognize_hand_ai(
         mw = float(np.median([t.width for t in best.tiles]))
         mh = float(np.median([t.height for t in best.tiles]))
         if mw > 0 and mh > 0:
-            zx1 = max(0, int(min(local_xs) - mw * 2.5))
-            zx2 = min(img_w, int(max(local_x2s) + mw * 2.5))
+            zx1 = max(0, int(min(local_xs) - mw * 3.0))
+            zx2 = min(img_w, int(max(local_x2s) + mw * 3.0))
             zy1 = max(0, int(min(local_ys) - mh * 1.5))
             zy2 = min(img_h, int(max(local_y2s) + mh * 1.5))
             if (zx2 - zx1) < img_w * 0.88 or (zy2 - zy1) < img_h * 0.50:
@@ -477,13 +544,121 @@ def recognize_hand_ai(
                     )
                 ):
                     best = zoomed
+            with _last_hand_band_lock:
+                _last_hand_band = (img_w, img_h, (zx1, zy1, zx2 - zx1, zy2 - zy1))
 
     return best
 
 
+def _resolve_red_five_tie(
+    patch: np.ndarray,
+    items_dict: dict[str, np.ndarray],
+    best_code: str,
+    best_score: float,
+    best_loc: tuple[int, int],
+    tile_cx: float,
+    x1: int,
+    max_cx_diff: float,
+) -> tuple[str, float, tuple[int, int]]:
+    """赤5と通常5のスコアが近いときは、色の近さ（BGR平均差）で見分ける。"""
+    partner_code = _RED_FIVE_PAIRS.get(best_code)
+    if partner_code is None or partner_code not in items_dict:
+        return best_code, best_score, best_loc
+
+    best_tpl = items_dict[best_code]
+    partner_tpl = items_dict[partner_code]
+    ph, pw = partner_tpl.shape[:2]
+    if ph > patch.shape[0] or pw > patch.shape[1]:
+        return best_code, best_score, best_loc
+
+    res = cv2.matchTemplate(patch, partner_tpl, cv2.TM_CCOEFF_NORMED)
+    _min_v, max_v, _min_l, max_l = cv2.minMaxLoc(res)
+    p_score = float(max_v)
+    match_cx = x1 + max_l[0] + pw / 2.0
+    if abs(match_cx - tile_cx) > max_cx_diff:
+        return best_code, best_score, best_loc
+    if abs(p_score - best_score) > 0.04:
+        if p_score > best_score:
+            return partner_code, p_score, (int(max_l[0]), int(max_l[1]))
+        return best_code, best_score, best_loc
+
+    bx, by = best_loc
+    bh, bw = best_tpl.shape[:2]
+    crop_b = patch[by : by + bh, bx : bx + bw]
+    px_m, py_m = int(max_l[0]), int(max_l[1])
+    crop_p = patch[py_m : py_m + ph, px_m : px_m + pw]
+    if crop_b.shape == best_tpl.shape and crop_p.shape == partner_tpl.shape:
+        dist_b = float(np.mean(np.abs(crop_b.astype(np.int16) - best_tpl.astype(np.int16))))
+        dist_p = float(np.mean(np.abs(crop_p.astype(np.int16) - partner_tpl.astype(np.int16))))
+        if dist_p < dist_b:
+            return partner_code, p_score, (px_m, py_m)
+    return best_code, best_score, best_loc
+
+
+def _get_scaled_hybrid_templates(
+    templates_dir: Path,
+    scales_to_try: list[float],
+) -> list[dict[str, np.ndarray]]:
+    """有効な登録画像とリサイズ結果をフォルダ更新情報ベースでキャッシュする。"""
+    if not templates_dir.exists():
+        return []
+    resolved = templates_dir.resolve()
+    sig_items: list[tuple[str, int, int]] = []
+    for p in sorted(resolved.glob("*.png")):
+        if p.stem.startswith("btn_"):
+            continue
+        try:
+            st = p.stat()
+            sig_items.append((p.stem, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    sig = tuple(sig_items)
+    if not sig:
+        return []
+    scale_key = tuple(round(s, 3) for s in scales_to_try)
+    cache_key = (resolved, sig, scale_key)
+    with _hybrid_tpl_cache_lock:
+        cached = _hybrid_tpl_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    templates = load_templates(templates_dir)
+    valid_templates = {
+        code: tpl
+        for code, tpl in templates.items()
+        if tpl is not None
+        and tpl.size > 0
+        and tpl.shape[0] >= 8
+        and tpl.shape[1] >= 8
+        and float(np.std(tpl)) > 1.0
+    }
+    if not valid_templates:
+        return []
+
+    scaled_dicts: list[dict[str, np.ndarray]] = []
+    for sc in scales_to_try:
+        d: dict[str, np.ndarray] = {}
+        for code, tpl in valid_templates.items():
+            if abs(sc - 1.0) < 1e-6:
+                resized = tpl
+            else:
+                th0, tw0 = tpl.shape[:2]
+                new_size = (max(1, int(round(tw0 * sc))), max(1, int(round(th0 * sc))))
+                interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR
+                resized = cv2.resize(tpl, new_size, interpolation=interp)
+            d[code] = resized
+        scaled_dicts.append(d)
+
+    with _hybrid_tpl_cache_lock:
+        if len(_hybrid_tpl_cache) >= 16:
+            _hybrid_tpl_cache.pop(next(iter(_hybrid_tpl_cache)))
+        _hybrid_tpl_cache[cache_key] = scaled_dicts
+    return scaled_dicts
+
+
 def _match_template_in_strip(
     image: np.ndarray,
-    scaled_sets: list[list[tuple[str, np.ndarray]]],
+    scaled_dicts: list[dict[str, np.ndarray]],
     x1: int,
     y1: int,
     x2: int,
@@ -507,16 +682,21 @@ def _match_template_in_strip(
     if cx2 <= cx1 or cy2 <= cy1 or max_cx < min_cx:
         return None
     strip = image[cy1:cy2, cx1:cx2]
+    # 無地の卓背景（牌がない空白）は全テンプレート照合をスキップして高速化する
+    if float(np.std(strip)) < 12.0:
+        return None
     strip_h, strip_w = strip.shape[:2]
 
     best_code: Optional[str] = None
     best_score = -1.0
     best_box: Optional[tuple[int, int, int, int]] = None
+    best_loc: tuple[int, int] = (0, 0)
+    best_dict: Optional[dict[str, np.ndarray]] = None
     min_center_dist = row_mw * 0.72
     max_bot_diff = row_mh * 0.55
 
-    for items in scaled_sets:
-        for code, tpl in items:
+    for items_dict in scaled_dicts:
+        for code, tpl in items_dict.items():
             tpl_h, tpl_w = tpl.shape[:2]
             if tpl_h > strip_h or tpl_w > strip_w:
                 continue
@@ -547,19 +727,36 @@ def _match_template_in_strip(
 
             best_score = score
             best_code = code
+            best_loc = (mx, my)
+            best_dict = items_dict
             best_box = (base_x + cx1 + mx, base_y + cy1 + my, tpl_w, tpl_h)
-        if best_score >= template_threshold:
+        # 似た牌で先に高い点が出ても、全部の登録画像とくらべてから決める
+        if best_score >= HYBRID_FAST_ACCEPT:
             break
 
-    if best_code is None or best_box is None:
+    if best_code is None or best_box is None or best_dict is None:
         return None
+    if best_code in _RED_FIVE_PAIRS:
+        b_cx = best_box[0] - base_x + best_box[2] / 2.0
+        best_code, best_score, best_loc = _resolve_red_five_tie(
+            strip,
+            best_dict,
+            best_code,
+            best_score,
+            best_loc,
+            b_cx,
+            cx1,
+            row_mw * 0.40,
+        )
+        btpl = best_dict[best_code]
+        best_box = (base_x + cx1 + best_loc[0], base_y + cy1 + best_loc[1], btpl.shape[1], btpl.shape[0])
     bx, by, bw, bh = best_box
     return DetectedTile(code=best_code, x=bx, y=by, width=bw, height=bh, score=best_score)
 
 
 def _recover_missing_tiles_hybrid(
     image: np.ndarray,
-    scaled_sets: list[list[tuple[str, np.ndarray]]],
+    scaled_dicts: list[dict[str, np.ndarray]],
     tiles: list[DetectedTile],
     base_x: int,
     base_y: int,
@@ -582,6 +779,7 @@ def _recover_missing_tiles_hybrid(
     py_bot = max(8, int(row_mh * 0.30))
     strip_y1 = int(round(row_top - py_top))
     strip_y2 = int(round(row_bot + py_bot))
+    gap_threshold = min(template_threshold, HYBRID_GAP_MIN_THRESHOLD)
 
     # Pass A: 手牌の途中にできたすき間（最大2枚まで補完）
     for _ in range(2):
@@ -600,7 +798,7 @@ def _recover_missing_tiles_hybrid(
             curr_cx = curr_local_x + curr.width / 2.0
             hit = _match_template_in_strip(
                 image=image,
-                scaled_sets=scaled_sets,
+                scaled_dicts=scaled_dicts,
                 x1=int(round(prev_local_x + prev.width - row_mw * 0.25)),
                 y1=strip_y1,
                 x2=int(round(curr_local_x + row_mw * 0.25)),
@@ -613,7 +811,7 @@ def _recover_missing_tiles_hybrid(
                 row_bot=row_bot,
                 base_x=base_x,
                 base_y=base_y,
-                template_threshold=template_threshold,
+                template_threshold=gap_threshold,
             )
             if hit is not None:
                 result.append(hit)
@@ -633,7 +831,7 @@ def _recover_missing_tiles_hybrid(
         last_cx = last_local_x + last.width / 2.0
         hit = _match_template_in_strip(
             image=image,
-            scaled_sets=scaled_sets,
+            scaled_dicts=scaled_dicts,
             x1=int(round(last_right - row_mw * 0.20)),
             y1=strip_y1,
             x2=int(round(last_right + row_mw * 1.85)),
@@ -662,7 +860,7 @@ def _recover_missing_tiles_hybrid(
         first_cx = first_local_x + first.width / 2.0
         hit = _match_template_in_strip(
             image=image,
-            scaled_sets=scaled_sets,
+            scaled_dicts=scaled_dicts,
             x1=int(round(first_local_x - row_mw * 1.45)),
             y1=strip_y1,
             x2=int(round(first_local_x + row_mw * 0.20)),
@@ -692,64 +890,54 @@ def recognize_hand_hybrid(
     conf_threshold: float = 0.22,
     template_threshold: float = HYBRID_TEMPLATE_THRESHOLD,
     search_region: Optional[tuple[int, int, int, int]] = None,
+    use_band_hint: bool = False,
 ) -> HandReading:
     """ハイブリッド読み取り：AIで素早く牌の位置を見つけ、登録済み画像で1枚ずつ照合・補正する。
 
     - 登録していない牌はそのまま AI の判定を残すため、0〜36枚の一部登録でも動く
     - 黄色い背（上側）を含めて手動登録した画像にも対応するよう上側を広めに切り出す
     - 平坦なダミー画像や隣の牌への横ズレ誤反応を防ぐ
+    - 赤5と通常5の判定が近いときは色差で見分ける
     """
     ai_reading = recognize_hand_ai(
         captured,
         model_path,
         conf_threshold=conf_threshold,
         search_region=search_region,
+        use_band_hint=use_band_hint,
     )
     if not ai_reading.tiles:
         return ai_reading
 
-    templates = load_templates(templates_dir)
-    valid_templates = {
-        code: tpl
-        for code, tpl in templates.items()
-        if tpl is not None
-        and tpl.size > 0
-        and tpl.shape[0] >= 8
-        and tpl.shape[1] >= 8
-        and float(np.std(tpl)) > 1.0
-    }
-    if not valid_templates:
+    # 先に幅の中央値だけ仮計算して、キャッシュされたスケール済みテンプレートを引く
+    base_dicts = _get_scaled_hybrid_templates(templates_dir, [1.0])
+    if not base_dicts or not base_dicts[0]:
         return ai_reading
 
     ai_mw = float(np.median([t.width for t in ai_reading.tiles]))
-    tpl_mw = float(np.median([tp.shape[1] for tp in valid_templates.values()]))
+    tpl_mw = float(np.median([tp.shape[1] for tp in base_dicts[0].values()]))
     ratio = (ai_mw / tpl_mw) if tpl_mw > 0 else 1.0
     scales_to_try = [1.0] if 0.92 <= ratio <= 1.08 else [ratio, 1.0]
-
-    scaled_sets: list[list[tuple[str, np.ndarray]]] = []
-    for sc in scales_to_try:
-        items: list[tuple[str, np.ndarray]] = []
-        for code, tpl in valid_templates.items():
-            if abs(sc - 1.0) < 1e-6:
-                resized = tpl
-            else:
-                th0, tw0 = tpl.shape[:2]
-                new_size = (max(1, int(round(tw0 * sc))), max(1, int(round(th0 * sc))))
-                interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR
-                resized = cv2.resize(tpl, new_size, interpolation=interp)
-            items.append((code, resized))
-        scaled_sets.append(items)
+    scaled_dicts = base_dicts if scales_to_try == [1.0] else _get_scaled_hybrid_templates(templates_dir, scales_to_try)
+    if not scaled_dicts:
+        return ai_reading
 
     image = captured.image_bgr
     img_h, img_w = image.shape[:2]
     base_x, base_y = captured.offset_x, captured.offset_y
 
-    refined_tiles: list[DetectedTile] = []
-    for tile in ai_reading.tiles:
+    row_mw = float(np.median([t.width for t in ai_reading.tiles]))
+
+    def _refine_one(tile: DetectedTile) -> DetectedTile:
         lx = tile.x - base_x
         ly = tile.y - base_y
         tw = tile.width
         th = tile.height
+        # AIの枠が細すぎる（牌の一部しか囲めていない）ときは、列のふつうの幅で探す
+        if tw < row_mw * 0.8:
+            cx0 = lx + tw / 2.0
+            tw = int(round(row_mw))
+            lx = int(round(cx0 - tw / 2.0))
 
         px = max(6, int(tw * 0.22))
         py_top = max(12, int(th * 0.75))
@@ -759,16 +947,58 @@ def recognize_hand_hybrid(
         y1 = max(0, ly - py_top)
         y2 = min(img_h, ly + th + py_bot)
         patch = image[y1:y2, x1:x2]
+        patch_h, patch_w = patch.shape[:2]
 
         tile_cx = lx + tw / 2.0
         max_cx_diff = max(6.0, tw * 0.35)
 
         best_code: Optional[str] = None
         best_score = -1.0
-        for items in scaled_sets:
-            for code, tpl in items:
+        best_loc: tuple[int, int] = (0, 0)
+        best_dict: Optional[dict[str, np.ndarray]] = None
+
+        # 高速チェック：まず AI が判定した牌（と赤5/通常5の相方）だけ先に照合する
+        priority_codes = [tile.code]
+        partner = _RED_FIVE_PAIRS.get(tile.code)
+        if partner is not None:
+            priority_codes.append(partner)
+
+        first_dict = scaled_dicts[0]
+        for code in priority_codes:
+            tpl = first_dict.get(code)
+            if tpl is None:
+                continue
+            tpl_h, tpl_w = tpl.shape[:2]
+            if tpl_h > patch_h or tpl_w > patch_w:
+                continue
+            res = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
+            _min_v, max_v, _min_l, max_l = cv2.minMaxLoc(res)
+            score = float(max_v)
+            if score <= best_score:
+                continue
+            match_cx = x1 + max_l[0] + tpl_w / 2.0
+            if abs(match_cx - tile_cx) > max_cx_diff:
+                continue
+            best_score = score
+            best_code = code
+            best_loc = (int(max_l[0]), int(max_l[1]))
+            best_dict = first_dict
+
+        if best_code is not None and best_dict is not None and best_score >= HYBRID_FAST_ACCEPT:
+            best_code, best_score, best_loc = _resolve_red_five_tie(
+                patch, best_dict, best_code, best_score, best_loc, tile_cx, x1, max_cx_diff
+            )
+            return DetectedTile(
+                code=best_code, x=tile.x, y=tile.y, width=tile.width, height=tile.height, score=best_score
+            )
+
+        checked_first = set(priority_codes)
+        for s_idx, items_dict in enumerate(scaled_dicts):
+            for code, tpl in items_dict.items():
+                if s_idx == 0 and code in checked_first:
+                    continue
                 tpl_h, tpl_w = tpl.shape[:2]
-                if tpl_h > patch.shape[0] or tpl_w > patch.shape[1]:
+                if tpl_h > patch_h or tpl_w > patch_w:
                     continue
                 res = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
                 _min_v, max_v, _min_l, max_l = cv2.minMaxLoc(res)
@@ -780,26 +1010,35 @@ def recognize_hand_hybrid(
                     continue
                 best_score = score
                 best_code = code
-            if best_score >= template_threshold:
+                best_loc = (int(max_l[0]), int(max_l[1]))
+                best_dict = items_dict
+            # 似た牌（同じ色の3と5など）で先に高い点が出ても、全部の登録画像とくらべてから決める
+            if best_score >= HYBRID_FAST_ACCEPT:
                 break
 
-        if best_code is not None and best_score >= template_threshold:
-            refined_tiles.append(
-                DetectedTile(
-                    code=best_code,
-                    x=tile.x,
-                    y=tile.y,
-                    width=tile.width,
-                    height=tile.height,
-                    score=best_score,
-                )
+        if best_code is not None and best_dict is not None and best_code in _RED_FIVE_PAIRS:
+            best_code, best_score, best_loc = _resolve_red_five_tie(
+                patch, best_dict, best_code, best_score, best_loc, tile_cx, x1, max_cx_diff
             )
-        else:
-            refined_tiles.append(tile)
 
+        accept = best_score >= template_threshold or (
+            tile.score < HYBRID_LOW_AI_CONF and best_score >= HYBRID_LOW_AI_TEMPLATE_THRESHOLD
+        )
+        if best_code is not None and accept:
+            return DetectedTile(
+                code=best_code,
+                x=tile.x,
+                y=tile.y,
+                width=tile.width,
+                height=tile.height,
+                score=best_score,
+            )
+        return tile
+
+    refined_tiles = list(_hybrid_pool.map(_refine_one, ai_reading.tiles))
     refined_tiles = _recover_missing_tiles_hybrid(
         image=image,
-        scaled_sets=scaled_sets,
+        scaled_dicts=scaled_dicts,
         tiles=refined_tiles,
         base_x=base_x,
         base_y=base_y,
