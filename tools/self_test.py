@@ -6,6 +6,10 @@ import pathlib
 import sys
 import tempfile
 
+# Windowsの画面(コンソール)でも日本語を表示できるようにする
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
