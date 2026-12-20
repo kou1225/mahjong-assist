@@ -14,6 +14,28 @@ DRAGON_INDICES = (31, 32, 33)  # 白・發・中
 _DRAGON_NAMES = {31: "白", 32: "發", 33: "中"}
 _SUIT_NAMES = {0: "萬子（マンズ）", 1: "筒子（ピンズ）", 2: "索子（ソウズ）"}
 
+TARGET_YAKU_AUTO = "auto"
+TARGET_YAKU_RIICHI = "riichi"
+TARGET_YAKU_TANYAO = "tanyao"
+TARGET_YAKU_YAKUHAI = "yakuhai"
+TARGET_YAKU_CHIITOI = "chiitoi"
+TARGET_YAKU_HONITSU = "honitsu"
+TARGET_YAKU_TOITOI = "toitoi"
+TARGET_YAKU_KOKUSHI = "kokushi"
+
+TARGET_YAKU_CHOICES: list[tuple[str, str]] = [
+    (TARGET_YAKU_AUTO, "おまかせ（いちばん勝ちやすい手）"),
+    (TARGET_YAKU_RIICHI, "リーチ（鳴かずに早く上がる）"),
+    (TARGET_YAKU_TANYAO, "タンヤオ（2〜8の数字だけ）"),
+    (TARGET_YAKU_YAKUHAI, "役牌（白・發・中）"),
+    (TARGET_YAKU_CHIITOI, "チートイツ（同じ牌2枚を7組）"),
+    (TARGET_YAKU_HONITSU, "ホンイツ・チンイツ（1色あつめ）"),
+    (TARGET_YAKU_TOITOI, "トイトイ（同じ牌3枚を4組）"),
+    (TARGET_YAKU_KOKUSHI, "国士無双（1・9・漢字を全種）"),
+]
+_VALID_TARGET_YAKU = {code for code, _ in TARGET_YAKU_CHOICES}
+_TARGET_YAKU_LABELS = dict(TARGET_YAKU_CHOICES)
+
 _YAKU_JA = {
     "Riichi": "リーチ",
     "Double Riichi": "ダブリー",
@@ -111,6 +133,74 @@ def _terminal_or_honor_count(counts_34: list[int]) -> int:
         if idx >= 27 or (idx % 9) in (0, 8):
             total += qty
     return total
+
+
+def _is_yaochuu_34(idx_34: int) -> bool:
+    return idx_34 >= 27 or (idx_34 % 9) in (0, 8)
+
+
+def _off_suit_count(counts_34: list[int], target_suit: Optional[int]) -> int:
+    """指定した色（target_suit）以外の数牌の枚数を数える（字牌は含めない）。"""
+    total = 0
+    for idx, qty in enumerate(counts_34):
+        if qty <= 0 or idx >= 27:
+            continue
+        if target_suit is None or (idx // 9) != target_suit:
+            total += qty
+    return total
+
+
+def _toitoi_shanten(counts_34: list[int], total_hand_tiles: int) -> int:
+    """トイトイ（刻子4組＋雀頭1組）だけの向聴数を計算する。"""
+    completed_melds = max(0, (14 - total_hand_tiles) // 3)
+    triplets = sum(1 for qty in counts_34 if qty >= 3)
+    pairs = sum(1 for qty in counts_34 if qty == 2)
+    total_triplets = min(4, triplets + completed_melds)
+    return 8 - 2 * total_triplets - min(pairs, max(0, 5 - total_triplets))
+
+
+def _dragon_tier(counts_34: list[int]) -> int:
+    """三元牌（白・發・中）のそろい具合（小さいほど良い）。"""
+    max_dragon = max(counts_34[d] for d in DRAGON_INDICES)
+    if max_dragon >= 3:
+        return 0
+    if max_dragon == 2:
+        return 1
+    if max_dragon == 1:
+        return 2
+    return 3
+
+
+def _calc_shanten_for_target(
+    shanten_calc: Shanten,
+    counts_34: list[int],
+    total_tiles: int,
+    is_closed: bool,
+    effective_target: str,
+) -> int:
+    if effective_target == TARGET_YAKU_CHIITOI:
+        return shanten_calc.calculate_shanten_for_chiitoitsu_hand(counts_34.copy())
+    if effective_target == TARGET_YAKU_KOKUSHI:
+        return shanten_calc.calculate_shanten_for_kokushi_hand(counts_34.copy())
+    if effective_target == TARGET_YAKU_TOITOI:
+        return _toitoi_shanten(counts_34, total_tiles)
+    if effective_target == TARGET_YAKU_YAKUHAI:
+        return shanten_calc.calculate_shanten(
+            counts_34.copy(),
+            use_chiitoitsu=False,
+            use_kokushi=False,
+        )
+    if effective_target in (TARGET_YAKU_TANYAO, TARGET_YAKU_HONITSU):
+        return shanten_calc.calculate_shanten(
+            counts_34.copy(),
+            use_chiitoitsu=is_closed,
+            use_kokushi=False,
+        )
+    return shanten_calc.calculate_shanten(
+        counts_34.copy(),
+        use_chiitoitsu=is_closed,
+        use_kokushi=is_closed,
+    )
 
 
 def _dominant_suit(counts_34: list[int]) -> tuple[Optional[int], int]:
@@ -382,13 +472,19 @@ def _build_beginner_guidance(
     return ("", "狙い：いちばん早くリーチ（ふつうの上がり）")
 
 
-def calculate_best_discard(hand_codes: list[str]) -> DiscardAnalysis:
+def calculate_best_discard(
+    hand_codes: list[str],
+    target_yaku: str = TARGET_YAKU_AUTO,
+) -> DiscardAnalysis:
     """手牌から、向聴数と受け入れ枚数に基づいておすすめの切る牌を計算する。
 
     注意:
         他家の河やドラ表示牌は考慮せず、手牌の中だけで計算するシンプルな骨組みです。
         同じ牌種（例: 赤5と通常5）を両方持っている場合は、通常5を優先して切ります。
     """
+    if target_yaku not in _VALID_TARGET_YAKU:
+        target_yaku = TARGET_YAKU_AUTO
+
     count = len(hand_codes)
     if count not in VALID_HAND_COUNTS:
         if count + 1 in VALID_HAND_COUNTS:
@@ -434,11 +530,19 @@ def calculate_best_discard(hand_codes: list[str]) -> DiscardAnalysis:
 
     # 14枚のときのみ七対子・国士無双も判定する（鳴き手は通常形のみ）
     is_closed = count == 14
+    effective_target = target_yaku
+    fallback_note = ""
+    if not is_closed and target_yaku in (TARGET_YAKU_RIICHI, TARGET_YAKU_CHIITOI, TARGET_YAKU_KOKUSHI):
+        effective_target = TARGET_YAKU_AUTO
+        fallback_note = "※鳴いているためこの役は作れません（おまかせで計算中）"
+
     shanten_calc = Shanten()
-    current_shanten = shanten_calc.calculate_shanten(
-        original_34.copy(),
-        use_chiitoitsu=is_closed,
-        use_kokushi=is_closed,
+    current_shanten = _calc_shanten_for_target(
+        shanten_calc,
+        original_34,
+        count,
+        is_closed,
+        effective_target,
     )
 
     if current_shanten == -1:
@@ -461,15 +565,21 @@ def calculate_best_discard(hand_codes: list[str]) -> DiscardAnalysis:
         if prev is None or (prev[2] and not tile.is_red):
             chosen_slot_by_index[idx_34] = (slot_idx, code, tile.is_red)
 
+    honitsu_suit: Optional[int] = None
+    if effective_target == TARGET_YAKU_HONITSU:
+        honitsu_suit, _ = _dominant_suit(original_34)
+
     candidates: list[DiscardCandidate] = []
     for idx_34, (slot_idx, code, _is_red) in chosen_slot_by_index.items():
         if idx_34 not in eval_cache:
             after_34 = original_34.copy()
             after_34[idx_34] -= 1
-            shanten_after = shanten_calc.calculate_shanten(
-                after_34.copy(),
-                use_chiitoitsu=is_closed,
-                use_kokushi=is_closed,
+            shanten_after = _calc_shanten_for_target(
+                shanten_calc,
+                after_34,
+                count - 1,
+                is_closed,
+                effective_target,
             )
 
             ukeire_count = 0
@@ -478,11 +588,22 @@ def calculate_best_discard(hand_codes: list[str]) -> DiscardAnalysis:
                 remaining = 4 - original_34[draw_idx]
                 if remaining <= 0:
                     continue
+                if effective_target == TARGET_YAKU_TANYAO and _is_yaochuu_34(draw_idx):
+                    continue
+                if (
+                    effective_target == TARGET_YAKU_HONITSU
+                    and draw_idx < 27
+                    and honitsu_suit is not None
+                    and (draw_idx // 9) != honitsu_suit
+                ):
+                    continue
                 after_34[draw_idx] += 1
-                shanten_draw = shanten_calc.calculate_shanten(
-                    after_34.copy(),
-                    use_chiitoitsu=is_closed,
-                    use_kokushi=is_closed,
+                shanten_draw = _calc_shanten_for_target(
+                    shanten_calc,
+                    after_34,
+                    count,
+                    is_closed,
+                    effective_target,
                 )
                 after_34[draw_idx] -= 1
 
@@ -512,65 +633,109 @@ def calculate_best_discard(hand_codes: list[str]) -> DiscardAnalysis:
         )
 
     min_shanten = min(c.shanten_after for c in candidates)
-    eval_scores: dict[int, float] = {}
-    tenpai_yaku_by_slot: dict[int, list[str]] = {}
     after_34_by_slot: dict[int, list[int]] = {}
-
     for c in candidates:
         idx_34 = TILE_BY_CODE[c.tile_code].index_34
         after_34 = original_34.copy()
         after_34[idx_34] -= 1
         after_34_by_slot[c.hand_slot_index] = after_34
-        after_codes_13 = [code for i, code in enumerate(hand_codes) if i != c.hand_slot_index]
 
-        if c.shanten_after == min_shanten:
-            if min_shanten == 0:
-                ev, yaku_ja, _pts = _evaluate_tenpai_candidate(
-                    after_codes_13,
-                    after_34,
-                    original_34,
-                    c.useful_tile_indices,
-                    is_closed,
-                )
-                eval_scores[c.hand_slot_index] = ev
-                tenpai_yaku_by_slot[c.hand_slot_index] = yaku_ja
-            elif min_shanten == 1:
-                avg_waits = _two_step_tenpai_quality(
-                    shanten_calc,
-                    after_34,
-                    original_34,
-                    c.useful_tile_indices,
-                    is_closed,
-                )
-                yaku_bonus = _hand_value_bonus(after_codes_13, after_34, is_closed)
-                eval_scores[c.hand_slot_index] = (
-                    c.ukeire_count * (1.0 + 0.12 * min(avg_waits, 12.0)) * (1.0 + 0.10 * yaku_bonus)
-                )
+    if effective_target in (TARGET_YAKU_AUTO, TARGET_YAKU_RIICHI):
+        eval_scores: dict[int, float] = {}
+        tenpai_yaku_by_slot: dict[int, list[str]] = {}
+
+        for c in candidates:
+            after_34 = after_34_by_slot[c.hand_slot_index]
+            after_codes_13 = [code for i, code in enumerate(hand_codes) if i != c.hand_slot_index]
+
+            if c.shanten_after == min_shanten:
+                if min_shanten == 0:
+                    ev, yaku_ja, _pts = _evaluate_tenpai_candidate(
+                        after_codes_13,
+                        after_34,
+                        original_34,
+                        c.useful_tile_indices,
+                        is_closed,
+                    )
+                    eval_scores[c.hand_slot_index] = ev
+                    tenpai_yaku_by_slot[c.hand_slot_index] = yaku_ja
+                elif min_shanten == 1:
+                    avg_waits = _two_step_tenpai_quality(
+                        shanten_calc,
+                        after_34,
+                        original_34,
+                        c.useful_tile_indices,
+                        is_closed,
+                    )
+                    yaku_bonus = _hand_value_bonus(after_codes_13, after_34, is_closed)
+                    eval_scores[c.hand_slot_index] = (
+                        c.ukeire_count * (1.0 + 0.12 * min(avg_waits, 12.0)) * (1.0 + 0.10 * yaku_bonus)
+                    )
+                else:
+                    yaku_bonus = _hand_value_bonus(after_codes_13, after_34, is_closed)
+                    eval_scores[c.hand_slot_index] = c.ukeire_count * (1.0 + 0.08 * yaku_bonus)
             else:
-                yaku_bonus = _hand_value_bonus(after_codes_13, after_34, is_closed)
-                eval_scores[c.hand_slot_index] = c.ukeire_count * (1.0 + 0.08 * yaku_bonus)
-        else:
-            eval_scores[c.hand_slot_index] = float(c.ukeire_count)
+                eval_scores[c.hand_slot_index] = float(c.ukeire_count)
 
-    candidates.sort(
-        key=lambda c: (
-            c.shanten_after,
-            -round(eval_scores[c.hand_slot_index], 4),
-            -c.ukeire_count,
-            1 if TILE_BY_CODE[c.tile_code].is_red else 0,
-            _tie_break_priority(c.tile_code),
-            c.hand_slot_index,
+        candidates.sort(
+            key=lambda c: (
+                c.shanten_after,
+                -round(eval_scores[c.hand_slot_index], 4),
+                -c.ukeire_count,
+                1 if TILE_BY_CODE[c.tile_code].is_red else 0,
+                _tie_break_priority(c.tile_code),
+                c.hand_slot_index,
+            )
         )
-    )
 
-    best = candidates[0]
-    advice_headline, strategy_note = _build_beginner_guidance(
-        best,
-        after_34_by_slot[best.hand_slot_index],
-        is_closed,
-        tenpai_yaku_by_slot.get(best.hand_slot_index, []),
-        shanten_calc,
-    )
+        best = candidates[0]
+        yaku_ja = tenpai_yaku_by_slot.get(best.hand_slot_index, [])
+        advice_headline, strategy_note = _build_beginner_guidance(
+            best,
+            after_34_by_slot[best.hand_slot_index],
+            is_closed,
+            yaku_ja,
+            shanten_calc,
+        )
+        if effective_target == TARGET_YAKU_RIICHI:
+            if best.shanten_after == 0 and yaku_ja:
+                strategy_note = f"狙い（指定中）：リーチ（予想の役：{'・'.join(yaku_ja[:4])}）"
+            else:
+                strategy_note = "狙い（指定中）：リーチ（鳴かずに早く上がる）"
+        if fallback_note:
+            strategy_note = f"{strategy_note}　{fallback_note}"
+    else:
+        has_any_dragon = any(original_34[d] > 0 for d in DRAGON_INDICES)
+
+        def _target_sort_key(c: DiscardCandidate) -> tuple[int, ...]:
+            after_34 = after_34_by_slot[c.hand_slot_index]
+            tile = TILE_BY_CODE[c.tile_code]
+            is_red = 1 if tile.is_red else 0
+            tie = _tie_break_priority(c.tile_code)
+            if effective_target == TARGET_YAKU_TANYAO:
+                return (_terminal_or_honor_count(after_34), c.shanten_after, -c.ukeire_count, is_red, tie, c.hand_slot_index)
+            if effective_target == TARGET_YAKU_HONITSU:
+                return (_off_suit_count(after_34, honitsu_suit), c.shanten_after, -c.ukeire_count, is_red, tie, c.hand_slot_index)
+            if effective_target == TARGET_YAKU_YAKUHAI and has_any_dragon:
+                within = 0 if c.shanten_after <= min_shanten + 1 else 1
+                return (within, _dragon_tier(after_34), c.shanten_after, -c.ukeire_count, is_red, tie, c.hand_slot_index)
+            if effective_target == TARGET_YAKU_KOKUSHI:
+                return (c.shanten_after, -c.ukeire_count, 0 if not _is_yaochuu_34(tile.index_34) else 1, is_red, tie, c.hand_slot_index)
+            return (c.shanten_after, -c.ukeire_count, is_red, tie, c.hand_slot_index)
+
+        candidates.sort(key=_target_sort_key)
+        best = candidates[0]
+        if best.shanten_after == 0:
+            advice_headline = "切ったらリーチ！" if is_closed else "あと1枚で上がり！"
+        else:
+            advice_headline = ""
+
+        if effective_target == TARGET_YAKU_HONITSU and honitsu_suit is not None:
+            strategy_note = f"狙い（指定中）：{_SUIT_NAMES[honitsu_suit]}あつめ（ホンイツ・チンイツ）"
+        elif effective_target == TARGET_YAKU_YAKUHAI and not has_any_dragon:
+            strategy_note = "狙い（指定中）：役牌（白・發・中） ※手牌にまだないため通常効率で計算中"
+        else:
+            strategy_note = f"狙い（指定中）：{_TARGET_YAKU_LABELS[effective_target]}"
 
     return DiscardAnalysis(
         current_shanten=current_shanten,

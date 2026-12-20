@@ -5,8 +5,11 @@
 これで捨て牌（河）や、似た模様への誤反応を手牌に混ぜないようにしています。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import threading
 from typing import Optional
 
 import cv2
@@ -33,6 +36,116 @@ _VALID_HAND_COUNTS = (2, 4, 5, 7, 8, 10, 11, 13, 14)
 # 前回うまく読めた倍率（ソフトを閉じるまで覚えておき、次は最初に試す）
 _last_good_scale = 1.0
 
+_DirSignature = tuple[tuple[str, int, int], ...]
+_ScaledEntry = dict[str, tuple[np.ndarray, Optional[np.ndarray]]]
+_MAX_SCALED_CACHE_ENTRIES = 24
+
+_cache_lock = threading.Lock()
+_template_cache: dict[Path, tuple[_DirSignature, dict[str, np.ndarray]]] = {}
+_scaled_cache: dict[tuple[Path, _DirSignature, float], _ScaledEntry] = {}
+_last_hand_band: dict[tuple[Path, int, int], tuple[int, int]] = {}
+_match_pool: Optional[ThreadPoolExecutor] = None
+
+
+def _get_match_pool() -> ThreadPoolExecutor:
+    """テンプレート照合用の再利用スレッドプールを返す。"""
+    global _match_pool
+    with _cache_lock:
+        if _match_pool is None:
+            _match_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+        return _match_pool
+
+
+def _compute_dir_signature(templates_dir: Path) -> _DirSignature:
+    entries: list[tuple[str, int, int]] = []
+    for path in templates_dir.glob("*.png"):
+        if path.stem not in TILE_BY_CODE:
+            continue
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        entries.append((path.name, st.st_mtime_ns, st.st_size))
+    entries.sort()
+    return tuple(entries)
+
+
+def _load_templates_with_sig(templates_dir: Path) -> tuple[Path, _DirSignature, dict[str, np.ndarray]]:
+    resolved = templates_dir.resolve()
+    if not resolved.exists():
+        return resolved, (), {}
+
+    signature = _compute_dir_signature(resolved)
+    with _cache_lock:
+        cached = _template_cache.get(resolved)
+        if cached is not None and cached[0] == signature:
+            return resolved, signature, cached[1]
+
+    templates: dict[str, np.ndarray] = {}
+    for name, _mtime, _size in signature:
+        path = resolved / name
+        code = path.stem
+        try:
+            raw_bytes = path.read_bytes()
+        except OSError:
+            continue
+        if not raw_bytes:
+            continue
+        buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+        image = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if image is not None:
+            templates[code] = image
+
+    with _cache_lock:
+        _template_cache[resolved] = (signature, templates)
+        # 更新があったフォルダの古い縮小キャッシュは捨てる
+        stale = [k for k in _scaled_cache if k[0] == resolved and k[1] != signature]
+        for k in stale:
+            _scaled_cache.pop(k, None)
+    return resolved, signature, templates
+
+
+def _make_small_template(template_bgr: np.ndarray) -> Optional[np.ndarray]:
+    tpl_h, tpl_w = template_bgr.shape[:2]
+    if tpl_h == 0 or tpl_w == 0 or min(tpl_h, tpl_w) * COARSE_FACTOR < COARSE_MIN_SIDE:
+        return None
+    return cv2.resize(
+        template_bgr,
+        (max(1, int(round(tpl_w * COARSE_FACTOR))), max(1, int(round(tpl_h * COARSE_FACTOR)))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _get_scaled_templates(
+    resolved_dir: Path,
+    signature: _DirSignature,
+    templates: dict[str, np.ndarray],
+    scale: float,
+) -> _ScaledEntry:
+    key = (resolved_dir, signature, scale)
+    with _cache_lock:
+        cached = _scaled_cache.get(key)
+        if cached is not None:
+            return cached
+
+    entry: _ScaledEntry = {}
+    for code, template in templates.items():
+        if scale != 1.0:
+            h, w = template.shape[:2]
+            new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+            scaled_tpl = cv2.resize(template, new_size, interpolation=interp)
+        else:
+            scaled_tpl = template
+        entry[code] = (scaled_tpl, _make_small_template(scaled_tpl))
+
+    with _cache_lock:
+        while len(_scaled_cache) >= _MAX_SCALED_CACHE_ENTRIES:
+            oldest_key = next(iter(_scaled_cache))
+            _scaled_cache.pop(oldest_key, None)
+        _scaled_cache[key] = entry
+    return entry
+
 
 @dataclass
 class DetectedTile:
@@ -58,29 +171,14 @@ class HandReading:
 
 
 def load_templates(templates_dir: Path) -> dict[str, np.ndarray]:
-    """保存済みの牌画像（BGRカラー）を読み込む。
+    """保存済みの牌画像（BGRカラー）を読み込む（更新時のみ再読み込みするキャッシュ付き）。
 
     Windowsの日本語を含むフォルダ名でも確実に読めるよう、
     cv2.imread ではなく bytes 読み込み + cv2.imdecode を使う。
     また、赤ドラと通常の5を見分けるためグレースケールにはしない。
     """
-    templates: dict[str, np.ndarray] = {}
-    if not templates_dir.exists():
-        return templates
-
-    for path in templates_dir.glob("*.png"):
-        code = path.stem
-        if code not in TILE_BY_CODE:
-            continue
-        raw_bytes = path.read_bytes()
-        if not raw_bytes:
-            continue
-        buf = np.frombuffer(raw_bytes, dtype=np.uint8)
-        image = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-        if image is not None:
-            templates[code] = image
-
-    return templates
+    _resolved, _sig, templates = _load_templates_with_sig(templates_dir)
+    return dict(templates)
 
 
 def _overlap_ratio(a: DetectedTile, b: DetectedTile) -> float:
@@ -149,6 +247,7 @@ def _find_one_template(
     code: str,
     threshold: float,
     max_candidates: int,
+    small_tpl: Optional[np.ndarray] = None,
 ) -> list[DetectedTile]:
     """1種類の牌を画面から探す（縮小画像で候補を出し、元の大きさで確かめる）。"""
     tpl_h, tpl_w = template_bgr.shape[:2]
@@ -165,11 +264,12 @@ def _find_one_template(
             found.append(DetectedTile(code, x, y, tpl_w, tpl_h, score))
         return found
 
-    small_tpl = cv2.resize(
-        template_bgr,
-        (max(1, int(round(tpl_w * COARSE_FACTOR))), max(1, int(round(tpl_h * COARSE_FACTOR)))),
-        interpolation=cv2.INTER_AREA,
-    )
+    if small_tpl is None:
+        small_tpl = cv2.resize(
+            template_bgr,
+            (max(1, int(round(tpl_w * COARSE_FACTOR))), max(1, int(round(tpl_h * COARSE_FACTOR)))),
+            interpolation=cv2.INTER_AREA,
+        )
     if small_tpl.shape[0] > screen_coarse.shape[0] or small_tpl.shape[1] > screen_coarse.shape[1]:
         return []
     coarse = cv2.matchTemplate(screen_coarse, small_tpl, cv2.TM_CCOEFF_NORMED)
@@ -207,6 +307,7 @@ def _find_all(
     scale: float,
     threshold: float,
     max_per_template: int,
+    pre_scaled: Optional[_ScaledEntry] = None,
 ) -> list[DetectedTile]:
     """全種類の牌を探して、重なりを除いた一覧を返す（座標は target_bgr 基準）。"""
     coarse = cv2.resize(
@@ -216,22 +317,40 @@ def _find_all(
         fy=COARSE_FACTOR,
         interpolation=cv2.INTER_AREA,
     )
-    candidates: list[DetectedTile] = []
-    for code, template in templates.items():
-        if scale != 1.0:
-            h, w = template.shape[:2]
-            new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
-            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-            template = cv2.resize(template, new_size, interpolation=interp)
+
+    items: list[tuple[str, np.ndarray, Optional[np.ndarray]]] = []
+    if pre_scaled is not None:
+        for code, (scaled_tpl, small_tpl) in pre_scaled.items():
+            items.append((code, scaled_tpl, small_tpl))
+    else:
+        for code, template in templates.items():
+            if scale != 1.0:
+                h, w = template.shape[:2]
+                new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+                interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+                template = cv2.resize(template, new_size, interpolation=interp)
+            items.append((code, template, _make_small_template(template)))
+
+    def _match_one(item: tuple[str, np.ndarray, Optional[np.ndarray]]) -> list[DetectedTile]:
+        code, scaled_tpl, small_tpl = item
         found = _find_one_template(
             target_bgr,
             coarse,
-            template,
+            scaled_tpl,
             code,
             threshold,
             max_candidates=max_per_template * 4,
+            small_tpl=small_tpl,
         )
-        candidates.extend(_apply_nms(found, limit=max_per_template))
+        return _apply_nms(found, limit=max_per_template)
+
+    candidates: list[DetectedTile] = []
+    if len(items) >= 4:
+        for sub in _get_match_pool().map(_match_one, items):
+            candidates.extend(sub)
+    else:
+        for item in items:
+            candidates.extend(_match_one(item))
     return _apply_nms(candidates)
 
 
@@ -361,19 +480,34 @@ def _offset(tiles: list[DetectedTile], dx: int, dy: int) -> list[DetectedTile]:
     ]
 
 
+def _compute_hand_band(
+    tiles: list[DetectedTile],
+    base_y: int,
+    img_h: int,
+) -> tuple[int, int]:
+    min_y = min(t.y - base_y for t in tiles)
+    max_y = max(t.y - base_y + t.height for t in tiles)
+    mh = float(np.median([t.height for t in tiles]))
+    strip_y0 = max(0, int(min_y - mh * 1.8))
+    strip_y1 = min(img_h, int(max_y + mh * 1.5))
+    return strip_y0, strip_y1
+
+
 def recognize_hand(
     captured: CapturedScreen,
     templates_dir: Path,
     threshold: float = 0.85,
     search_region: Optional[tuple[int, int, int, int]] = None,
     max_per_template: int = 8,
+    use_band_hint: bool = False,
 ) -> HandReading:
     """取り込んだ画面から手牌を読み取る。
 
     まず登録したときと同じ大きさで探し、手牌の列が見つからないときは
     画面の大きさが変わった可能性があるので、いくつかの倍率で探し直す。
+    use_band_hint=True のときは、前回手牌を見つけた高さの帯を先に高速スキャンする。
     """
-    templates = load_templates(templates_dir)
+    resolved_dir, signature, templates = _load_templates_with_sig(templates_dir)
     if not templates:
         return HandReading(tiles=[])
 
@@ -390,11 +524,83 @@ def recognize_hand(
         base_x += rx
         base_y += ry
 
-    if image.shape[0] == 0 or image.shape[1] == 0:
+    img_h, img_w = image.shape[:2]
+    if img_h == 0 or img_w == 0:
         return HandReading(tiles=[])
 
+    def _run_loose_retries(
+        current: HandReading,
+        target_img: np.ndarray,
+        target_base_y: int,
+        pre_scaled: _ScaledEntry,
+        preserve_other: bool,
+    ) -> HandReading:
+        loose_limit = max(max_per_template, 24)
+        for loose_th in LOOSE_THRESHOLDS:
+            if loose_th >= threshold:
+                continue
+            loose_found = _find_all(
+                target_img,
+                templates,
+                current.scale,
+                loose_th,
+                loose_limit,
+                pre_scaled=pre_scaled,
+            )
+            loose_hand, loose_side, loose_others = _pick_hand_row(loose_found)
+            if len(current.tiles) < len(loose_hand) <= 14:
+                current = HandReading(
+                    tiles=_offset(loose_hand, base_x, target_base_y),
+                    scale=current.scale,
+                    side_tiles=loose_side,
+                    other_tiles=max(current.other_tiles, loose_others) if preserve_other else loose_others,
+                    all_found=_offset(loose_found, base_x, target_base_y),
+                )
+                if len(current.tiles) in _VALID_HAND_COUNTS:
+                    break
+        return current
+
+    global _last_good_scale
+    band_key = (resolved_dir, img_w, img_h)
+
+    # 高速パス：前回の手牌の高さ帯だけを先に調べる（外れたらそのまま全体スキャンへ戻る）
+    if use_band_hint and search_region is None:
+        with _cache_lock:
+            band = _last_hand_band.get(band_key)
+        if band is not None:
+            by0, by1 = max(0, band[0]), min(img_h, band[1])
+            if by1 > by0:
+                band_img = image[by0:by1, :]
+                band_base_y = base_y + by0
+                pre_scaled = _get_scaled_templates(resolved_dir, signature, templates, _last_good_scale)
+                found_b = _find_all(band_img, templates, _last_good_scale, threshold, max_per_template, pre_scaled=pre_scaled)
+                hand_b, side_b, others_b = _pick_hand_row(found_b)
+                band_reading = HandReading(
+                    tiles=_offset(hand_b, base_x, band_base_y),
+                    scale=_last_good_scale,
+                    side_tiles=side_b,
+                    other_tiles=others_b,
+                    all_found=_offset(found_b, base_x, band_base_y),
+                )
+                if len(band_reading.tiles) >= 4 and len(band_reading.tiles) not in _VALID_HAND_COUNTS:
+                    band_reading = _run_loose_retries(
+                        band_reading,
+                        band_img,
+                        band_base_y,
+                        pre_scaled,
+                        preserve_other=False,
+                    )
+                if (
+                    len(band_reading.tiles) >= MIN_ROW_FOR_SCALE_1
+                    and len(band_reading.tiles) in _VALID_HAND_COUNTS
+                ):
+                    with _cache_lock:
+                        _last_hand_band[band_key] = _compute_hand_band(band_reading.tiles, base_y, img_h)
+                    return band_reading
+
     def read_at(scale: float) -> HandReading:
-        found = _find_all(image, templates, scale, threshold, max_per_template)
+        pre_scaled = _get_scaled_templates(resolved_dir, signature, templates, scale)
+        found = _find_all(image, templates, scale, threshold, max_per_template, pre_scaled=pre_scaled)
         hand, side, others = _pick_hand_row(found)
         return HandReading(
             tiles=_offset(hand, base_x, base_y),
@@ -404,7 +610,6 @@ def recognize_hand(
             all_found=_offset(found, base_x, base_y),
         )
 
-    global _last_good_scale
     order = [_last_good_scale] + [s for s in (1.0,) + FALLBACK_SCALES if s != _last_good_scale]
 
     best = read_at(order[0])
@@ -424,22 +629,30 @@ def recognize_hand(
         len(best.tiles) not in _VALID_HAND_COUNTS
         and (len(best.tiles) >= 4 or (search_region is not None and len(best.tiles) >= 1))
     ):
-        loose_limit = max(max_per_template, 24)
-        for loose_th in LOOSE_THRESHOLDS:
-            if loose_th >= threshold:
-                continue
-            loose_found = _find_all(image, templates, best.scale, loose_th, loose_limit)
-            loose_hand, loose_side, loose_others = _pick_hand_row(loose_found)
-            if len(best.tiles) < len(loose_hand) <= 14:
-                best = HandReading(
-                    tiles=_offset(loose_hand, base_x, base_y),
-                    scale=best.scale,
-                    side_tiles=loose_side,
-                    other_tiles=loose_others,
-                    all_found=_offset(loose_found, base_x, base_y),
-                )
-                if len(best.tiles) in _VALID_HAND_COUNTS:
-                    break
+        pre_scaled = _get_scaled_templates(resolved_dir, signature, templates, best.scale)
+        if search_region is None and len(best.tiles) >= 4:
+            strip_y0, strip_y1 = _compute_hand_band(best.tiles, base_y, img_h)
+            retry_img = image[strip_y0:strip_y1, :]
+            best = _run_loose_retries(
+                best,
+                retry_img,
+                base_y + strip_y0,
+                pre_scaled,
+                preserve_other=True,
+            )
+        else:
+            best = _run_loose_retries(
+                best,
+                image,
+                base_y,
+                pre_scaled,
+                preserve_other=False,
+            )
+
+    if search_region is None and len(best.tiles) >= 4:
+        with _cache_lock:
+            _last_hand_band[band_key] = _compute_hand_band(best.tiles, base_y, img_h)
+
     return best
 
 

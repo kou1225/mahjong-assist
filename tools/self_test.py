@@ -102,6 +102,7 @@ def main():
 
     check_ai()
     check_calls()
+    check_v6()
 
     print("失敗:", len(failures))
     return 1 if failures else 0
@@ -165,6 +166,50 @@ def check_calls():
     check("鳴き: テンパイ中は鳴かない", a.current_shanten == 0 and not a.pon_options and not a.chi_options)
     a = analyze_calls("1m 2m 3m 4p 5p 6p 7s 8s 9s 1z 5z".split())
     check("鳴き: 枚数が合わないときは知らせる", a.error_message is not None)
+
+
+def check_v6():
+    """v6 で足した、狙う役・カン・ハイブリッド読み取りを確かめる。"""
+    from modules import ai_recognizer as ai
+    from modules.call_advisor import analyze_ankan
+    from modules.discard_calculator import TARGET_YAKU_CHOICES
+    from modules.tile_recognizer import DetectedTile
+
+    hand = "1m 2m 3m 0m 5m 4p 5p 6p 7s 8s 9s 5z 5z 2s".split()
+    ok = True
+    for code, _label in TARGET_YAKU_CHOICES:
+        a = calculate_best_discard(hand, target_yaku=code)
+        ok = ok and a.best_candidate is not None
+    check("狙う役: どの役を選んでも切る牌を出す", ok)
+    a = calculate_best_discard("1m 2m 3m 4p 5p 6p 7s 8s 5z 5z 9m".split(), target_yaku="chiitoi")
+    check("狙う役: 鳴いた手で門前の役を選んだら、おまかせで計算する",
+          a.best_candidate is not None and "おまかせ" in a.strategy_note, a.strategy_note)
+    k = analyze_ankan("1m 1m 1m 1m 2p 3p 4p 5s 6s 7s 9s 9s 3z 4z".split())
+    check("カン: 4枚そろって形が崩れないならカンをすすめる",
+          len(k) == 1 and k[0].tile_index_34 == 0 and k[0].is_recommended, k)
+
+    # ハイブリッド: 場所は合っていて種類を半分まちがえるAIを、登録画像で直せるか
+    img, boxes = synth.screen(hand, seed=3)
+    cap = CapturedScreen(img, 0, 0, img.shape[1], img.shape[0])
+
+    def fake_ai(_cap, _model, conf_threshold=0.22, search_region=None):
+        tiles = [DetectedTile(c if i % 2 else "1z", x, y, synth.TW, synth.TH, 0.6)
+                 for i, (c, x, y) in enumerate(boxes)]
+        return ai.HandReading(tiles=tiles, scale=1.0, all_found=tiles)
+
+    real = ai.recognize_hand_ai
+    try:
+        ai.recognize_hand_ai = fake_ai
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            r = ai.recognize_hand_hybrid(cap, pathlib.Path("x"), folder)
+            check("ハイブリッド: 登録0枚なら AI の読みのまま", r.tiles[0].code == "1z")
+            make_templates(folder)
+            r = ai.recognize_hand_hybrid(cap, pathlib.Path("x"), folder)
+            check("ハイブリッド: 登録画像がある牌は正しく読み直す", [t.code for t in r.tiles] == hand,
+                  [t.code for t in r.tiles])
+    finally:
+        ai.recognize_hand_ai = real
 
 
 if __name__ == "__main__":

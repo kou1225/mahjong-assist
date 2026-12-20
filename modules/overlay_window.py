@@ -8,6 +8,10 @@ from typing import Optional
 
 TRANSPARENT_COLOR = "#010203"
 BORDER_COLOR = "#FF0000"
+PON_BORDER_COLOR = "#1c71d8"   # 青：ポン
+CHI_BORDER_COLOR = "#26a269"   # 緑：チー
+KAN_BORDER_COLOR = "#ff2e93"   # ピンク：カン
+CALL_BORDER_COLOR = PON_BORDER_COLOR
 BORDER_WIDTH = 5
 PADDING = 4
 
@@ -88,9 +92,12 @@ def _apply_click_through(window: tk.Misc) -> None:
 
 
 class RedFrameOverlay:
-    """ゲーム画面の上に赤い枠だけを重ねて表示する透明ウィンドウ。"""
+    """ゲーム画面の上に赤い枠（切る牌）や色分け枠（ポン=青／チー=緑／カン=ピンク）を重ねる透明ウィンドウ。"""
 
-    def __init__(self, parent: tk.Misc) -> None:
+    def __init__(self, parent: tk.Misc, border_color: str = BORDER_COLOR) -> None:
+        self._border_color = border_color
+        self._shown_rects: list[tuple[int, int, int, int]] = []
+        self._shown_colors: list[str] = []
         self._window = tk.Toplevel(parent)
         self._window.withdraw()
         self._window.overrideredirect(True)
@@ -113,12 +120,29 @@ class RedFrameOverlay:
     def _apply_click_through(self) -> None:
         _apply_click_through(self._window)
 
-    def show_rect(self, x: int, y: int, width: int, height: int) -> None:
-        """指定した画面座標のまわりに赤い枠を表示する。"""
-        win_x = int(x) - PADDING
-        win_y = int(y) - PADDING
-        win_w = max(1, int(width) + PADDING * 2)
-        win_h = max(1, int(height) + PADDING * 2)
+    def is_visible(self) -> bool:
+        try:
+            return self._window.state() != "withdrawn"
+        except tk.TclError:
+            return False
+
+    def show_colored_rects(
+        self,
+        items: list[tuple[tuple[int, int, int, int], str]],
+    ) -> None:
+        """指定した複数の画面座標のまわりに、それぞれ指定色の枠を表示する。"""
+        if not items:
+            self.hide()
+            return
+
+        rects = [rect for rect, _c in items]
+        colors = [color for _r, color in items]
+        win_x = min(int(r[0]) for r in rects) - PADDING
+        win_y = min(int(r[1]) for r in rects) - PADDING
+        win_x2 = max(int(r[0]) + int(r[2]) for r in rects) + PADDING
+        win_y2 = max(int(r[1]) + int(r[3]) for r in rects) + PADDING
+        win_w = max(1, win_x2 - win_x)
+        win_h = max(1, win_y2 - win_y)
 
         # マルチモニターの負座標にも対応できるよう +d / -d 形式を使う
         self._window.geometry(f"{win_w}x{win_h}{win_x:+d}{win_y:+d}")
@@ -126,22 +150,44 @@ class RedFrameOverlay:
         self._canvas.delete("all")
 
         inset = BORDER_WIDTH // 2
-        self._canvas.create_rectangle(
-            inset,
-            inset,
-            win_w - inset - 1,
-            win_h - inset - 1,
-            outline=BORDER_COLOR,
-            width=BORDER_WIDTH,
-        )
+        for (rx, ry, rw, rh), outline in zip(rects, colors):
+            lx1 = int(rx) - PADDING - win_x + inset
+            ly1 = int(ry) - PADDING - win_y + inset
+            lx2 = int(rx) + int(rw) + PADDING - win_x - inset - 1
+            ly2 = int(ry) + int(rh) + PADDING - win_y - inset - 1
+            self._canvas.create_rectangle(
+                lx1,
+                ly1,
+                lx2,
+                ly2,
+                outline=outline,
+                width=BORDER_WIDTH,
+            )
 
+        self._shown_rects = list(rects)
+        self._shown_colors = list(colors)
         self._window.deiconify()
         self._window.update_idletasks()
         self._apply_click_through()
         self._window.lift()
 
+    def show_rects(
+        self,
+        rects: list[tuple[int, int, int, int]],
+        color: Optional[str] = None,
+    ) -> None:
+        """指定した複数の画面座標のまわりに枠を表示する。"""
+        outline = color or self._border_color
+        self.show_colored_rects([(rect, outline) for rect in rects])
+
+    def show_rect(self, x: int, y: int, width: int, height: int) -> None:
+        """指定した画面座標のまわりに枠を1つ表示する。"""
+        self.show_rects([(x, y, width, height)])
+
     def hide(self) -> None:
-        """赤い枠を隠す。"""
+        """枠を隠す。"""
+        self._shown_rects = []
+        self._shown_colors = []
         self._window.withdraw()
 
     def destroy(self) -> None:

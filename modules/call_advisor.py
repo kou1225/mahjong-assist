@@ -9,7 +9,7 @@
     などの注記を付けて安全側に判定します。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +17,22 @@ import cv2
 import numpy as np
 from mahjong.shanten import Shanten
 
+from modules.discard_calculator import (
+    TARGET_YAKU_AUTO,
+    TARGET_YAKU_CHIITOI,
+    TARGET_YAKU_HONITSU,
+    TARGET_YAKU_KOKUSHI,
+    TARGET_YAKU_RIICHI,
+    TARGET_YAKU_TANYAO,
+    TARGET_YAKU_TOITOI,
+    TARGET_YAKU_YAKUHAI,
+    _VALID_TARGET_YAKU,
+    _dominant_suit,
+    _is_yaochuu_34,
+    _off_suit_count,
+    _terminal_or_honor_count,
+    _toitoi_shanten,
+)
 from modules.screen_capture import CapturedScreen
 from tiles import codes_to_34_array, index_34_to_label
 
@@ -26,22 +42,40 @@ WIND_INDICES = (27, 28, 29, 30)  # 東・南・西・北
 
 BUTTON_PON_CODE = "btn_pon"
 BUTTON_CHI_CODE = "btn_chi"
+BUTTON_KAN_CODE = "btn_kan"
+BUTTON_RIICHI_CODE = "btn_riichi"
+BUTTON_RON_CODE = "btn_ron"
 CALL_BUTTON_ITEMS: list[tuple[str, str]] = [
     (BUTTON_PON_CODE, "【鳴きボタン】ポン"),
     (BUTTON_CHI_CODE, "【鳴きボタン】チー"),
+    (BUTTON_KAN_CODE, "【鳴きボタン】カン"),
+    (BUTTON_RIICHI_CODE, "【ボタン】リーチ"),
+    (BUTTON_RON_CODE, "【ボタン】ロン"),
 ]
 
 
 @dataclass(frozen=True)
 class CallButtonsDetected:
-    """画面上で見つかった鳴きボタン。"""
+    """画面上で見つかった鳴き・リーチ・ロンボタン。"""
 
     has_pon: bool = False
     has_chi: bool = False
+    has_kan: bool = False
+    has_riichi: bool = False
+    has_ron: bool = False
 
     @property
     def any_detected(self) -> bool:
-        return self.has_pon or self.has_chi
+        return self.has_pon or self.has_chi or self.has_kan or self.has_riichi or self.has_ron
+
+
+@dataclass
+class AnkanOption:
+    """手牌に同じ牌が4枚そろったとき（暗カン候補）の評価結果。"""
+
+    tile_index_34: int
+    is_recommended: bool
+    reason: str
 
 
 @dataclass
@@ -67,6 +101,7 @@ class CallAnalysis:
     pon_options: list[CallOption]
     chi_options: list[CallOption]
     error_message: Optional[str] = None
+    winning_tiles: list[int] = field(default_factory=list)
 
 
 def _is_all_tanyao(counts_34: list[int]) -> bool:
@@ -254,8 +289,123 @@ def _sort_key(opt: CallOption) -> tuple[int, int, int, int]:
     )
 
 
-def analyze_calls(hand_codes: list[str]) -> CallAnalysis:
+def _best_discard_after_call_targeted(
+    shanten_calc: Shanten,
+    after_call_34: list[int],
+    used_for_remaining_34: list[int],
+    forbidden_discards: set[int],
+    current_shanten: int,
+    count_before_call: int,
+    effective_target: str,
+    target_suit: Optional[int],
+) -> Optional[tuple[int, int, int]]:
+    """指定役（トイトイ・タンヤオ・ホンイツ）の鳴き後最良切りを探す。"""
+    best: Optional[tuple[int, ...]] = None
+    after_count = count_before_call - 3
+
+    for d_idx in range(34):
+        if after_call_34[d_idx] <= 0 or d_idx in forbidden_discards:
+            continue
+        rem_34 = after_call_34.copy()
+        rem_34[d_idx] -= 1
+
+        if effective_target == TARGET_YAKU_TOITOI:
+            shanten_after = _toitoi_shanten(rem_34, after_count)
+            if shanten_after >= current_shanten or shanten_after > 2:
+                continue
+            ukeire = 0
+            for draw_idx in range(34):
+                remaining = 4 - used_for_remaining_34[draw_idx]
+                if remaining <= 0:
+                    continue
+                rem_34[draw_idx] += 1
+                if _toitoi_shanten(rem_34, after_count + 1) < shanten_after:
+                    ukeire += remaining
+                rem_34[draw_idx] -= 1
+            score = (shanten_after, -ukeire, _tie_break_priority_34(d_idx), d_idx, ukeire)
+        elif effective_target == TARGET_YAKU_TANYAO:
+            non_tanyao = _terminal_or_honor_count(rem_34)
+            if non_tanyao > 1:
+                continue
+            shanten_after = shanten_calc.calculate_shanten(
+                rem_34.copy(),
+                use_chiitoitsu=False,
+                use_kokushi=False,
+            )
+            if shanten_after >= current_shanten or shanten_after > 2:
+                continue
+            ukeire = 0
+            for draw_idx in range(34):
+                if _is_yaochuu_34(draw_idx):
+                    continue
+                remaining = 4 - used_for_remaining_34[draw_idx]
+                if remaining <= 0:
+                    continue
+                rem_34[draw_idx] += 1
+                if (
+                    shanten_calc.calculate_shanten(
+                        rem_34.copy(),
+                        use_chiitoitsu=False,
+                        use_kokushi=False,
+                    )
+                    < shanten_after
+                ):
+                    ukeire += remaining
+                rem_34[draw_idx] -= 1
+            score = (shanten_after, non_tanyao, -ukeire, _tie_break_priority_34(d_idx), d_idx, ukeire)
+        elif effective_target == TARGET_YAKU_HONITSU:
+            off_suit = _off_suit_count(rem_34, target_suit)
+            if off_suit > 1:
+                continue
+            shanten_after = shanten_calc.calculate_shanten(
+                rem_34.copy(),
+                use_chiitoitsu=False,
+                use_kokushi=False,
+            )
+            if shanten_after >= current_shanten or shanten_after > 2:
+                continue
+            ukeire = 0
+            for draw_idx in range(34):
+                if draw_idx < 27 and target_suit is not None and (draw_idx // 9) != target_suit:
+                    continue
+                remaining = 4 - used_for_remaining_34[draw_idx]
+                if remaining <= 0:
+                    continue
+                rem_34[draw_idx] += 1
+                if (
+                    shanten_calc.calculate_shanten(
+                        rem_34.copy(),
+                        use_chiitoitsu=False,
+                        use_kokushi=False,
+                    )
+                    < shanten_after
+                ):
+                    ukeire += remaining
+                rem_34[draw_idx] -= 1
+            score = (off_suit, shanten_after, -ukeire, _tie_break_priority_34(d_idx), d_idx, ukeire)
+        else:
+            continue
+
+        if best is None or score < best:
+            best = score
+
+    if best is None:
+        return None
+    if effective_target == TARGET_YAKU_TOITOI:
+        return (best[3], best[0], best[4])
+    if effective_target == TARGET_YAKU_TANYAO:
+        return (best[4], best[0], best[5])
+    return (best[4], best[1], best[5])
+
+
+def analyze_calls(
+    hand_codes: list[str],
+    target_yaku: str = TARGET_YAKU_AUTO,
+) -> CallAnalysis:
     """手牌（13・10・7・4枚）から、鳴いてよいポン・チーの候補を計算する。"""
+    if target_yaku not in _VALID_TARGET_YAKU:
+        target_yaku = TARGET_YAKU_AUTO
+
     count = len(hand_codes)
     if count not in CALL_HAND_COUNTS:
         return CallAnalysis(
@@ -290,21 +440,144 @@ def analyze_calls(hand_codes: list[str]) -> CallAnalysis:
             )
 
     is_closed = count == 13
-    shanten_calc = Shanten()
-    current_shanten = shanten_calc.calculate_shanten(
-        original_34.copy(),
-        use_chiitoitsu=is_closed,
-        use_kokushi=is_closed,
-    )
+    effective_target = target_yaku
+    if not is_closed and target_yaku in (TARGET_YAKU_RIICHI, TARGET_YAKU_CHIITOI, TARGET_YAKU_KOKUSHI):
+        effective_target = TARGET_YAKU_AUTO
 
-    # すでにテンパイしているなら鳴かずに上がり待ちを勧める
-    if current_shanten <= 0:
+    shanten_calc = Shanten()
+    if effective_target == TARGET_YAKU_RIICHI:
+        current_shanten = shanten_calc.calculate_shanten(
+            original_34.copy(),
+            use_chiitoitsu=True,
+            use_kokushi=True,
+        )
+        winning_tiles: list[int] = []
+        if current_shanten <= 0:
+            for w_idx in range(34):
+                if original_34[w_idx] >= 4:
+                    continue
+                test_34 = original_34.copy()
+                test_34[w_idx] += 1
+                if (
+                    shanten_calc.calculate_shanten(
+                        test_34,
+                        use_chiitoitsu=True,
+                        use_kokushi=True,
+                    )
+                    == -1
+                ):
+                    winning_tiles.append(w_idx)
         return CallAnalysis(
             current_shanten=current_shanten,
             is_closed=is_closed,
             pon_options=[],
             chi_options=[],
+            winning_tiles=winning_tiles,
         )
+
+    if effective_target == TARGET_YAKU_CHIITOI:
+        current_shanten = shanten_calc.calculate_shanten_for_chiitoitsu_hand(original_34.copy())
+        winning_tiles = []
+        if current_shanten <= 0:
+            for w_idx in range(34):
+                if original_34[w_idx] >= 4:
+                    continue
+                test_34 = original_34.copy()
+                test_34[w_idx] += 1
+                if shanten_calc.calculate_shanten_for_chiitoitsu_hand(test_34) == -1:
+                    winning_tiles.append(w_idx)
+        return CallAnalysis(
+            current_shanten=current_shanten,
+            is_closed=is_closed,
+            pon_options=[],
+            chi_options=[],
+            winning_tiles=winning_tiles,
+        )
+
+    if effective_target == TARGET_YAKU_KOKUSHI:
+        current_shanten = shanten_calc.calculate_shanten_for_kokushi_hand(original_34.copy())
+        winning_tiles = []
+        if current_shanten <= 0:
+            for w_idx in range(34):
+                if original_34[w_idx] >= 4:
+                    continue
+                test_34 = original_34.copy()
+                test_34[w_idx] += 1
+                if shanten_calc.calculate_shanten_for_kokushi_hand(test_34) == -1:
+                    winning_tiles.append(w_idx)
+        return CallAnalysis(
+            current_shanten=current_shanten,
+            is_closed=is_closed,
+            pon_options=[],
+            chi_options=[],
+            winning_tiles=winning_tiles,
+        )
+
+    if effective_target == TARGET_YAKU_TOITOI:
+        current_shanten = _toitoi_shanten(original_34, count)
+        if current_shanten <= 0:
+            winning_tiles = []
+            for w_idx in range(34):
+                if original_34[w_idx] >= 4:
+                    continue
+                test_34 = original_34.copy()
+                test_34[w_idx] += 1
+                if _toitoi_shanten(test_34, count + 1) == -1:
+                    winning_tiles.append(w_idx)
+            return CallAnalysis(
+                current_shanten=current_shanten,
+                is_closed=is_closed,
+                pon_options=[],
+                chi_options=[],
+                winning_tiles=winning_tiles,
+            )
+    elif effective_target == TARGET_YAKU_YAKUHAI:
+        current_shanten = shanten_calc.calculate_shanten(
+            original_34.copy(),
+            use_chiitoitsu=False,
+            use_kokushi=False,
+        )
+    elif effective_target in (TARGET_YAKU_TANYAO, TARGET_YAKU_HONITSU):
+        current_shanten = shanten_calc.calculate_shanten(
+            original_34.copy(),
+            use_chiitoitsu=is_closed,
+            use_kokushi=False,
+        )
+    else:
+        current_shanten = shanten_calc.calculate_shanten(
+            original_34.copy(),
+            use_chiitoitsu=is_closed,
+            use_kokushi=is_closed,
+        )
+
+    # すでにテンパイしているなら鳴かずに上がり待ち（ロン待ち）を勧める
+    if current_shanten <= 0:
+        winning_tiles = []
+        for w_idx in range(34):
+            if original_34[w_idx] >= 4:
+                continue
+            test_34 = original_34.copy()
+            test_34[w_idx] += 1
+            if (
+                shanten_calc.calculate_shanten(
+                    test_34,
+                    use_chiitoitsu=is_closed if effective_target != TARGET_YAKU_YAKUHAI else False,
+                    use_kokushi=is_closed if effective_target == TARGET_YAKU_AUTO else False,
+                )
+                == -1
+            ):
+                winning_tiles.append(w_idx)
+        return CallAnalysis(
+            current_shanten=current_shanten,
+            is_closed=is_closed,
+            pon_options=[],
+            chi_options=[],
+            winning_tiles=winning_tiles,
+        )
+
+    honitsu_suit: Optional[int] = None
+    if effective_target == TARGET_YAKU_HONITSU:
+        honitsu_suit, _ = _dominant_suit(original_34)
 
     pon_options: list[CallOption] = []
     chi_best_by_target: dict[int, CallOption] = {}
@@ -313,35 +586,68 @@ def analyze_calls(hand_codes: list[str]) -> CallAnalysis:
     for t_idx in range(34):
         if not (2 <= original_34[t_idx] <= 3):
             continue
+        if effective_target == TARGET_YAKU_TANYAO and _is_yaochuu_34(t_idx):
+            continue
+        if (
+            effective_target == TARGET_YAKU_HONITSU
+            and t_idx < 27
+            and (honitsu_suit is None or (t_idx // 9) != honitsu_suit)
+        ):
+            continue
+
         after_call_34 = original_34.copy()
         after_call_34[t_idx] -= 2
         used_34 = original_34.copy()
         used_34[t_idx] += 1  # 相手から鳴いた1枚も含めて残り枚数を数える
 
-        best_d = _best_discard_after_call(
-            shanten_calc,
-            after_call_34,
-            used_34,
-            forbidden_discards={t_idx},
-            current_shanten=current_shanten,
-        )
-        if best_d is None:
-            continue
+        if effective_target in (TARGET_YAKU_TOITOI, TARGET_YAKU_TANYAO, TARGET_YAKU_HONITSU):
+            best_d = _best_discard_after_call_targeted(
+                shanten_calc,
+                after_call_34,
+                used_34,
+                forbidden_discards={t_idx},
+                current_shanten=current_shanten,
+                count_before_call=count,
+                effective_target=effective_target,
+                target_suit=honitsu_suit,
+            )
+            if best_d is None:
+                continue
+            d_idx, shanten_after, ukeire = best_d
+            if effective_target == TARGET_YAKU_TOITOI:
+                reason, is_cond = ("トイトイ狙い（指定中）", False)
+            elif effective_target == TARGET_YAKU_TANYAO:
+                reason, is_cond = ("タンヤオ狙い（指定中・喰いタンありなら）", True)
+            else:
+                reason, is_cond = ("染め手狙い（指定中）", False)
+        else:
+            best_d = _best_discard_after_call(
+                shanten_calc,
+                after_call_34,
+                used_34,
+                forbidden_discards={t_idx},
+                current_shanten=current_shanten,
+            )
+            if best_d is None:
+                continue
+            d_idx, shanten_after, ukeire = best_d
+            after_discard_34 = after_call_34.copy()
+            after_discard_34[d_idx] -= 1
+            if effective_target == TARGET_YAKU_YAKUHAI and t_idx in DRAGON_INDICES and shanten_after <= 3:
+                reason, is_cond = (f"役牌（{_short_tile_name(t_idx)}）狙い（指定中）", False)
+            else:
+                yaku = _classify_yaku_reason(
+                    call_type="pon",
+                    target_idx=t_idx,
+                    meld_indices=(t_idx, t_idx, t_idx),
+                    after_34=after_discard_34,
+                    is_closed=is_closed,
+                    shanten_after=shanten_after,
+                )
+                if yaku is None:
+                    continue
+                reason, is_cond = yaku
 
-        d_idx, shanten_after, ukeire = best_d
-        after_discard_34 = after_call_34.copy()
-        after_discard_34[d_idx] -= 1
-        yaku = _classify_yaku_reason(
-            call_type="pon",
-            target_idx=t_idx,
-            meld_indices=(t_idx, t_idx, t_idx),
-            after_34=after_discard_34,
-            is_closed=is_closed,
-            shanten_after=shanten_after,
-        )
-        if yaku is None:
-            continue
-        reason, is_cond = yaku
         pon_options.append(
             CallOption(
                 call_type="pon",
@@ -355,56 +661,85 @@ def analyze_calls(hand_codes: list[str]) -> CallAnalysis:
             )
         )
 
-    # チー候補
-    for t_idx in range(27):
-        if original_34[t_idx] >= 4:
-            continue
-        for (u1, u2), forbid in _chi_patterns(t_idx):
-            if original_34[u1] <= 0 or original_34[u2] <= 0:
+    # チー候補（トイトイ指定時は鳴かない）
+    if effective_target != TARGET_YAKU_TOITOI:
+        for t_idx in range(27):
+            if original_34[t_idx] >= 4:
                 continue
-            after_call_34 = original_34.copy()
-            after_call_34[u1] -= 1
-            after_call_34[u2] -= 1
-            used_34 = original_34.copy()
-            used_34[t_idx] += 1
+            if effective_target == TARGET_YAKU_TANYAO and _is_yaochuu_34(t_idx):
+                continue
+            if (
+                effective_target == TARGET_YAKU_HONITSU
+                and (honitsu_suit is None or (t_idx // 9) != honitsu_suit)
+            ):
+                continue
+            for (u1, u2), forbid in _chi_patterns(t_idx):
+                if original_34[u1] <= 0 or original_34[u2] <= 0:
+                    continue
+                if effective_target == TARGET_YAKU_TANYAO and (_is_yaochuu_34(u1) or _is_yaochuu_34(u2)):
+                    continue
+                after_call_34 = original_34.copy()
+                after_call_34[u1] -= 1
+                after_call_34[u2] -= 1
+                used_34 = original_34.copy()
+                used_34[t_idx] += 1
 
-            best_d = _best_discard_after_call(
-                shanten_calc,
-                after_call_34,
-                used_34,
-                forbidden_discards=forbid,
-                current_shanten=current_shanten,
-            )
-            if best_d is None:
-                continue
+                if effective_target in (TARGET_YAKU_TANYAO, TARGET_YAKU_HONITSU):
+                    best_d = _best_discard_after_call_targeted(
+                        shanten_calc,
+                        after_call_34,
+                        used_34,
+                        forbidden_discards=forbid,
+                        current_shanten=current_shanten,
+                        count_before_call=count,
+                        effective_target=effective_target,
+                        target_suit=honitsu_suit,
+                    )
+                    if best_d is None:
+                        continue
+                    d_idx, shanten_after, ukeire = best_d
+                    if effective_target == TARGET_YAKU_TANYAO:
+                        reason, is_cond = ("タンヤオ狙い（指定中・喰いタンありなら）", True)
+                    else:
+                        reason, is_cond = ("染め手狙い（指定中）", False)
+                else:
+                    best_d = _best_discard_after_call(
+                        shanten_calc,
+                        after_call_34,
+                        used_34,
+                        forbidden_discards=forbid,
+                        current_shanten=current_shanten,
+                    )
+                    if best_d is None:
+                        continue
+                    d_idx, shanten_after, ukeire = best_d
+                    after_discard_34 = after_call_34.copy()
+                    after_discard_34[d_idx] -= 1
+                    yaku = _classify_yaku_reason(
+                        call_type="chi",
+                        target_idx=t_idx,
+                        meld_indices=(t_idx, u1, u2),
+                        after_34=after_discard_34,
+                        is_closed=is_closed,
+                        shanten_after=shanten_after,
+                    )
+                    if yaku is None:
+                        continue
+                    reason, is_cond = yaku
 
-            d_idx, shanten_after, ukeire = best_d
-            after_discard_34 = after_call_34.copy()
-            after_discard_34[d_idx] -= 1
-            yaku = _classify_yaku_reason(
-                call_type="chi",
-                target_idx=t_idx,
-                meld_indices=(t_idx, u1, u2),
-                after_34=after_discard_34,
-                is_closed=is_closed,
-                shanten_after=shanten_after,
-            )
-            if yaku is None:
-                continue
-            reason, is_cond = yaku
-            opt = CallOption(
-                call_type="chi",
-                target_index_34=t_idx,
-                use_indices_34=(u1, u2),
-                discard_index_34=d_idx,
-                shanten_after=shanten_after,
-                ukeire_count=ukeire,
-                reason=reason,
-                is_conditional=is_cond,
-            )
-            prev = chi_best_by_target.get(t_idx)
-            if prev is None or _sort_key(opt) < _sort_key(prev):
-                chi_best_by_target[t_idx] = opt
+                opt = CallOption(
+                    call_type="chi",
+                    target_index_34=t_idx,
+                    use_indices_34=(u1, u2),
+                    discard_index_34=d_idx,
+                    shanten_after=shanten_after,
+                    ukeire_count=ukeire,
+                    reason=reason,
+                    is_conditional=is_cond,
+                )
+                prev = chi_best_by_target.get(t_idx)
+                if prev is None or _sort_key(opt) < _sort_key(prev):
+                    chi_best_by_target[t_idx] = opt
 
     pon_options.sort(key=_sort_key)
     chi_options = sorted(chi_best_by_target.values(), key=_sort_key)
@@ -417,8 +752,85 @@ def analyze_calls(hand_codes: list[str]) -> CallAnalysis:
     )
 
 
+def analyze_ankan(hand_codes: list[str]) -> list[AnkanOption]:
+    """自分の手番（14・11・8・5枚）で、同じ牌が4枚ある暗カン候補を評価する。"""
+    count = len(hand_codes)
+    if count not in (5, 8, 11, 14):
+        return []
+
+    try:
+        counts_34 = codes_to_34_array(hand_codes)
+    except ValueError:
+        return []
+
+    if any(qty > 4 for qty in counts_34):
+        return []
+
+    quads = [idx for idx, qty in enumerate(counts_34) if qty == 4]
+    if not quads:
+        return []
+
+    is_closed = count == 14
+    shanten_calc = Shanten()
+    best_no_kan = 99
+    for d_idx in range(34):
+        if counts_34[d_idx] <= 0:
+            continue
+        after_1 = counts_34.copy()
+        after_1[d_idx] -= 1
+        sh = shanten_calc.calculate_shanten(
+            after_1,
+            use_chiitoitsu=is_closed,
+            use_kokushi=is_closed,
+        )
+        if sh < best_no_kan:
+            best_no_kan = sh
+
+    options: list[AnkanOption] = []
+    for idx in quads:
+        rem_34 = counts_34.copy()
+        rem_34[idx] = 0
+        sh_kan = shanten_calc.calculate_shanten(
+            rem_34,
+            use_chiitoitsu=False,
+            use_kokushi=False,
+        )
+        if sh_kan > best_no_kan:
+            options.append(
+                AnkanOption(
+                    tile_index_34=idx,
+                    is_recommended=False,
+                    reason="カンすると形が崩れるため、そのまま切るのがおすすめ",
+                )
+            )
+        elif sh_kan <= 1:
+            reason = (
+                "テンパイ維持でカンOK（もう1枚引ける）"
+                if sh_kan == 0
+                else "形を崩さずカンOK（もう1枚引ける）"
+            )
+            options.append(
+                AnkanOption(
+                    tile_index_34=idx,
+                    is_recommended=True,
+                    reason=reason,
+                )
+            )
+        else:
+            options.append(
+                AnkanOption(
+                    tile_index_34=idx,
+                    is_recommended=False,
+                    reason="まだ上がりが遠いため、カンしないのが安全（相手のドラが増える）",
+                )
+            )
+
+    options.sort(key=lambda o: (0 if o.is_recommended else 1, o.tile_index_34))
+    return options
+
+
 def has_registered_call_buttons(templates_dir: Path) -> bool:
-    """「ポン」または「チー」ボタンの画像が登録されているか返す。"""
+    """「ポン」「チー」「カン」「リーチ」「ロン」ボタンのいずれかの画像が登録されているか返す。"""
     return any((templates_dir / f"{code}.png").is_file() for code, _label in CALL_BUTTON_ITEMS)
 
 
@@ -454,11 +866,17 @@ def detect_call_buttons(
     templates_dir: Path,
     threshold: float = 0.80,
 ) -> CallButtonsDetected:
-    """登録された「ポン」「チー」ボタン画像が画面に出ているか判定する。"""
+    """登録された「ポン」「チー」「カン」「リーチ」「ロン」ボタン画像が画面に出ているか判定する。"""
     if not templates_dir.exists():
         return CallButtonsDetected()
 
-    flags: dict[str, bool] = {BUTTON_PON_CODE: False, BUTTON_CHI_CODE: False}
+    flags: dict[str, bool] = {
+        BUTTON_PON_CODE: False,
+        BUTTON_CHI_CODE: False,
+        BUTTON_KAN_CODE: False,
+        BUTTON_RIICHI_CODE: False,
+        BUTTON_RON_CODE: False,
+    }
     for code, _label in CALL_BUTTON_ITEMS:
         path = templates_dir / f"{code}.png"
         if not path.is_file():
@@ -474,4 +892,10 @@ def detect_call_buttons(
             continue
         flags[code] = _match_button_image(captured.image_bgr, tpl, threshold)
 
-    return CallButtonsDetected(has_pon=flags[BUTTON_PON_CODE], has_chi=flags[BUTTON_CHI_CODE])
+    return CallButtonsDetected(
+        has_pon=flags[BUTTON_PON_CODE],
+        has_chi=flags[BUTTON_CHI_CODE],
+        has_kan=flags[BUTTON_KAN_CODE],
+        has_riichi=flags[BUTTON_RIICHI_CODE],
+        has_ron=flags[BUTTON_RON_CODE],
+    )

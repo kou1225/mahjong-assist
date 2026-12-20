@@ -20,11 +20,13 @@ from modules.tile_recognizer import (
     _apply_nms,
     _offset,
     absorb_lifted_tiles,
+    load_templates,
 )
 
 DEFAULT_MODEL_NAME = "mahjong-yolon-best.onnx"
 # 範囲指定時に手牌の枚数が足りないとき、少しだけゆるめて再確認するしきい値
 REGION_FALLBACK_CONF = 0.14
+HYBRID_TEMPLATE_THRESHOLD = 0.85
 _VALID_HAND_COUNTS = (2, 4, 5, 7, 8, 10, 11, 13, 14)
 
 # メタデータからクラス名が読めないときの保険（models/nano/mahjong-yolon-best.onnx と同じ順）
@@ -311,6 +313,55 @@ def _pick_hand_row_ai(
     return hand, side_tiles, others
 
 
+def _recognize_on_region(
+    session: ort.InferenceSession,
+    class_names: list[str],
+    imgsz: int,
+    image: np.ndarray,
+    base_x: int,
+    base_y: int,
+    region: tuple[int, int, int, int],
+    conf_threshold: float,
+    prefer_bottom: bool = False,
+) -> HandReading:
+    """指定範囲を切り出してAI推論を行い、不足時だけしきい値を少しゆるめて再確認する。"""
+    rx, ry, rw, rh = region
+    rx, ry = max(0, int(rx)), max(0, int(ry))
+    x_end = min(image.shape[1], rx + int(rw))
+    y_end = min(image.shape[0], ry + int(rh))
+    if x_end <= rx or y_end <= ry:
+        return HandReading(tiles=[])
+    crop = image[ry:y_end, rx:x_end]
+    found = _detect_tiled(session, class_names, imgsz, crop, conf_threshold)
+    hand, side, others = _pick_hand_row_ai(found, prefer_bottom=prefer_bottom)
+    best = HandReading(
+        tiles=_offset(hand, base_x + rx, base_y + ry),
+        scale=1.0,
+        side_tiles=side,
+        other_tiles=others,
+        all_found=_offset(found, base_x + rx, base_y + ry),
+    )
+    # 範囲指定時に手牌の枚数が足りない場合だけ、少しゆるめて再確認する
+    if (
+        len(best.tiles) not in _VALID_HAND_COUNTS
+        and conf_threshold > REGION_FALLBACK_CONF
+    ):
+        loose_found = _detect_tiled(session, class_names, imgsz, crop, REGION_FALLBACK_CONF)
+        loose_hand, loose_side, loose_others = _pick_hand_row_ai(loose_found, prefer_bottom=prefer_bottom)
+        if (
+            len(best.tiles) < len(loose_hand) <= 14
+            and len(loose_hand) in _VALID_HAND_COUNTS
+        ):
+            best = HandReading(
+                tiles=_offset(loose_hand, base_x + rx, base_y + ry),
+                scale=1.0,
+                side_tiles=loose_side,
+                other_tiles=loose_others,
+                all_found=_offset(loose_found, base_x + rx, base_y + ry),
+            )
+    return best
+
+
 def recognize_hand_ai(
     captured: CapturedScreen,
     model_path: Path,
@@ -324,51 +375,28 @@ def recognize_hand_ai(
         model_path: ONNXモデルのファイルパス。
         conf_threshold: 検出スコアの下限（0.0〜1.0）。
         search_region: ユーザーが設定した読み取り範囲 (x, y, width, height)。
-            省略時は画面全体を調べ、手牌が少なければ下部45%でも再確認する。
+            省略時は画面全体を調べたあと、見つけた手牌の列を自動で拡大して読み直す。
     """
     session, class_names, imgsz = _load_session(model_path)
 
     image = captured.image_bgr
     base_x, base_y = captured.offset_x, captured.offset_y
-    if image.shape[0] == 0 or image.shape[1] == 0:
+    img_h, img_w = image.shape[:2]
+    if img_h == 0 or img_w == 0:
         return HandReading(tiles=[])
 
     if search_region is not None:
-        rx, ry, rw, rh = search_region
-        rx, ry = max(0, int(rx)), max(0, int(ry))
-        x_end = min(image.shape[1], rx + int(rw))
-        y_end = min(image.shape[0], ry + int(rh))
-        if x_end <= rx or y_end <= ry:
-            return HandReading(tiles=[])
-        crop = image[ry:y_end, rx:x_end]
-        found = _detect_tiled(session, class_names, imgsz, crop, conf_threshold)
-        hand, side, others = _pick_hand_row_ai(found, prefer_bottom=False)
-        best = HandReading(
-            tiles=_offset(hand, base_x + rx, base_y + ry),
-            scale=1.0,
-            side_tiles=side,
-            other_tiles=others,
-            all_found=_offset(found, base_x + rx, base_y + ry),
+        return _recognize_on_region(
+            session,
+            class_names,
+            imgsz,
+            image,
+            base_x,
+            base_y,
+            search_region,
+            conf_threshold,
+            prefer_bottom=False,
         )
-        # 範囲指定時に手牌の枚数が足りない場合だけ、少しゆるめて再確認する
-        if (
-            len(best.tiles) not in _VALID_HAND_COUNTS
-            and conf_threshold > REGION_FALLBACK_CONF
-        ):
-            loose_found = _detect_tiled(session, class_names, imgsz, crop, REGION_FALLBACK_CONF)
-            loose_hand, loose_side, loose_others = _pick_hand_row_ai(loose_found, prefer_bottom=False)
-            if (
-                len(best.tiles) < len(loose_hand) <= 14
-                and len(loose_hand) in _VALID_HAND_COUNTS
-            ):
-                best = HandReading(
-                    tiles=_offset(loose_hand, base_x + rx, base_y + ry),
-                    scale=1.0,
-                    side_tiles=loose_side,
-                    other_tiles=loose_others,
-                    all_found=_offset(loose_found, base_x + rx, base_y + ry),
-                )
-        return best
 
     # 範囲未指定時：まず画面全体を読み、AI向けの列選択で捨て牌・2重検出・鳴き牌を外す
     found_full = _detect_on_crop(session, class_names, imgsz, image, conf_threshold)
@@ -383,8 +411,8 @@ def recognize_hand_ai(
 
     # 画面全体だと牌が小さくて8枚未満しか拾えない場合は、下の半分を小さな窓に分けて
     # 牌を縮めすぎずに読み直す（手牌はふつう画面の下にある）
-    if len(best.tiles) < 8 and image.shape[0] >= 200:
-        split_y = int(image.shape[0] * 0.5)
+    if len(best.tiles) < 8 and img_h >= 200:
+        split_y = int(img_h * 0.5)
         crop_bottom = image[split_y:, :]
         found_bot = _detect_tiled(session, class_names, imgsz, crop_bottom, conf_threshold)
         hand_bot, side_bot, others_bot = _pick_hand_row_ai(found_bot, prefer_bottom=True)
@@ -397,4 +425,159 @@ def recognize_hand_ai(
                 all_found=_offset(found_bot, base_x, base_y + split_y),
             )
 
+    # 自動ズーム（Pass 2）：見つけた手牌の列まわりだけを切り出して拡大し、取りこぼしや誤読を減らす
+    if len(best.tiles) >= 4:
+        local_xs = [t.x - base_x for t in best.tiles]
+        local_x2s = [t.x - base_x + t.width for t in best.tiles]
+        local_ys = [t.y - base_y for t in best.tiles]
+        local_y2s = [t.y - base_y + t.height for t in best.tiles]
+        mw = float(np.median([t.width for t in best.tiles]))
+        mh = float(np.median([t.height for t in best.tiles]))
+        if mw > 0 and mh > 0:
+            zx1 = max(0, int(min(local_xs) - mw * 2.5))
+            zx2 = min(img_w, int(max(local_x2s) + mw * 2.5))
+            zy1 = max(0, int(min(local_ys) - mh * 1.5))
+            zy2 = min(img_h, int(max(local_y2s) + mh * 1.5))
+            if (zx2 - zx1) < img_w * 0.88 or (zy2 - zy1) < img_h * 0.50:
+                zoomed = _recognize_on_region(
+                    session,
+                    class_names,
+                    imgsz,
+                    image,
+                    base_x,
+                    base_y,
+                    (zx1, zy1, zx2 - zx1, zy2 - zy1),
+                    conf_threshold,
+                    prefer_bottom=True,
+                )
+                if (
+                    len(best.tiles) <= len(zoomed.tiles) <= 14
+                    or (
+                        len(zoomed.tiles) in _VALID_HAND_COUNTS
+                        and len(best.tiles) not in _VALID_HAND_COUNTS
+                    )
+                ):
+                    best = zoomed
+
     return best
+
+
+def recognize_hand_hybrid(
+    captured: CapturedScreen,
+    model_path: Path,
+    templates_dir: Path,
+    conf_threshold: float = 0.22,
+    template_threshold: float = HYBRID_TEMPLATE_THRESHOLD,
+    search_region: Optional[tuple[int, int, int, int]] = None,
+) -> HandReading:
+    """ハイブリッド読み取り：AIで素早く牌の位置を見つけ、登録済み画像で1枚ずつ照合・補正する。
+
+    - 登録していない牌はそのまま AI の判定を残すため、0〜36枚の一部登録でも動く
+    - 黄色い背（上側）を含めて手動登録した画像にも対応するよう上側を広めに切り出す
+    - 平坦なダミー画像や隣の牌への横ズレ誤反応を防ぐ
+    """
+    ai_reading = recognize_hand_ai(
+        captured,
+        model_path,
+        conf_threshold=conf_threshold,
+        search_region=search_region,
+    )
+    if not ai_reading.tiles:
+        return ai_reading
+
+    templates = load_templates(templates_dir)
+    valid_templates = {
+        code: tpl
+        for code, tpl in templates.items()
+        if tpl is not None
+        and tpl.size > 0
+        and tpl.shape[0] >= 8
+        and tpl.shape[1] >= 8
+        and float(np.std(tpl)) > 1.0
+    }
+    if not valid_templates:
+        return ai_reading
+
+    ai_mw = float(np.median([t.width for t in ai_reading.tiles]))
+    tpl_mw = float(np.median([tp.shape[1] for tp in valid_templates.values()]))
+    ratio = (ai_mw / tpl_mw) if tpl_mw > 0 else 1.0
+    scales_to_try = [1.0] if 0.92 <= ratio <= 1.08 else [ratio, 1.0]
+
+    scaled_sets: list[list[tuple[str, np.ndarray]]] = []
+    for sc in scales_to_try:
+        items: list[tuple[str, np.ndarray]] = []
+        for code, tpl in valid_templates.items():
+            if abs(sc - 1.0) < 1e-6:
+                resized = tpl
+            else:
+                th0, tw0 = tpl.shape[:2]
+                new_size = (max(1, int(round(tw0 * sc))), max(1, int(round(th0 * sc))))
+                interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR
+                resized = cv2.resize(tpl, new_size, interpolation=interp)
+            items.append((code, resized))
+        scaled_sets.append(items)
+
+    image = captured.image_bgr
+    img_h, img_w = image.shape[:2]
+    base_x, base_y = captured.offset_x, captured.offset_y
+
+    refined_tiles: list[DetectedTile] = []
+    for tile in ai_reading.tiles:
+        lx = tile.x - base_x
+        ly = tile.y - base_y
+        tw = tile.width
+        th = tile.height
+
+        px = max(6, int(tw * 0.22))
+        py_top = max(12, int(th * 0.75))
+        py_bot = max(8, int(th * 0.30))
+        x1 = max(0, lx - px)
+        x2 = min(img_w, lx + tw + px)
+        y1 = max(0, ly - py_top)
+        y2 = min(img_h, ly + th + py_bot)
+        patch = image[y1:y2, x1:x2]
+
+        tile_cx = lx + tw / 2.0
+        max_cx_diff = max(6.0, tw * 0.35)
+
+        best_code: Optional[str] = None
+        best_score = -1.0
+        for items in scaled_sets:
+            for code, tpl in items:
+                tpl_h, tpl_w = tpl.shape[:2]
+                if tpl_h > patch.shape[0] or tpl_w > patch.shape[1]:
+                    continue
+                res = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
+                _min_v, max_v, _min_l, max_l = cv2.minMaxLoc(res)
+                score = float(max_v)
+                if score <= best_score:
+                    continue
+                match_cx = x1 + max_l[0] + tpl_w / 2.0
+                if abs(match_cx - tile_cx) > max_cx_diff:
+                    continue
+                best_score = score
+                best_code = code
+            if best_score >= template_threshold:
+                break
+
+        if best_code is not None and best_score >= template_threshold:
+            refined_tiles.append(
+                DetectedTile(
+                    code=best_code,
+                    x=tile.x,
+                    y=tile.y,
+                    width=tile.width,
+                    height=tile.height,
+                    score=best_score,
+                )
+            )
+        else:
+            refined_tiles.append(tile)
+
+    return HandReading(
+        tiles=refined_tiles,
+        scale=ai_reading.scale,
+        side_tiles=ai_reading.side_tiles,
+        other_tiles=ai_reading.other_tiles,
+        all_found=ai_reading.all_found,
+    )

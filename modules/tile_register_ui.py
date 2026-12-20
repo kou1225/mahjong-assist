@@ -329,7 +329,7 @@ class TileRegisterWindow(tk.Toplevel):
                 "② 画像の上で牌をマウスで四角く囲む → "
                 "③ 右側で種類を選んで「この画像を保存する」を押してください\n"
                 "※ 牌のふち（枠線）が少し入るように囲むと読み取りやすくなります。"
-                "一覧の一番下でゲームの「ポン」「チー」ボタンも登録できます。\n"
+                "一覧の一番下でゲームの「ポン」「チー」「カン」「リーチ」「ロン」ボタンも登録できます。\n"
                 "※ 「AIで自動検出してまとめて登録」を押すと、画面の牌をまとめて切り抜いて確認・保存できます。"
             ),
             anchor="w",
@@ -414,7 +414,10 @@ class TileRegisterWindow(tk.Toplevel):
         self.registered_info_label = tk.Label(right_panel, text="", anchor="w", fg="#5e5c64")
         self.registered_info_label.pack(fill="x", pady=(0, 4))
 
-        list_frame = tk.LabelFrame(right_panel, text="種類を選ぶ（牌37種＋鳴きボタン2種）")
+        list_frame = tk.LabelFrame(
+            right_panel,
+            text=f"種類を選ぶ（牌{len(ALL_TILES)}種＋鳴きボタン{len(CALL_BUTTON_ITEMS)}種）",
+        )
         list_frame.pack(fill="both", expand=True, pady=(0, 6))
 
         scrollbar = tk.Scrollbar(list_frame, orient="vertical")

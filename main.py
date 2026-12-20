@@ -11,21 +11,44 @@ from typing import Optional
 
 import numpy as np
 
-from modules.ai_recognizer import DEFAULT_MODEL_NAME, recognize_hand_ai, resolve_model_path
+from modules.ai_recognizer import (
+    DEFAULT_MODEL_NAME,
+    recognize_hand_ai,
+    recognize_hand_hybrid,
+    resolve_model_path,
+)
 from modules.auto_register import auto_register_from_tiles, auto_register_verified_slots
 from modules.call_advisor import (
     CALL_BUTTON_ITEMS,
     CALL_HAND_COUNTS,
+    AnkanOption,
     CallAnalysis,
     CallButtonsDetected,
     CallOption,
+    analyze_ankan,
     analyze_calls,
     detect_call_buttons,
     has_registered_call_buttons,
 )
-from modules.discard_calculator import DiscardAnalysis, calculate_best_discard
+from modules.discard_calculator import (
+    TARGET_YAKU_AUTO,
+    TARGET_YAKU_CHIITOI,
+    TARGET_YAKU_CHOICES,
+    TARGET_YAKU_KOKUSHI,
+    DiscardAnalysis,
+    calculate_best_discard,
+)
 from modules.game_profiles import DEFAULT_PROFILE_ID, GameProfile, GameProfileStore
-from modules.overlay_window import PADDING as OVERLAY_PADDING, CallBannerOverlay, RedFrameOverlay
+from modules.overlay_window import (
+    BORDER_WIDTH as OVERLAY_BORDER_WIDTH,
+    CALL_BORDER_COLOR,
+    CHI_BORDER_COLOR,
+    KAN_BORDER_COLOR,
+    PADDING as OVERLAY_PADDING,
+    PON_BORDER_COLOR,
+    CallBannerOverlay,
+    RedFrameOverlay,
+)
 from modules.region_selector_ui import (
     RegionSelectorWindow,
     load_scan_region,
@@ -37,6 +60,7 @@ from modules.tile_register_ui import TileRegisterWindow
 from tiles import ALL_TILES, TILE_BY_LABEL, code_to_label, index_34_to_label
 
 EXCLUDE_LABEL = "（除外する）"
+MODE_HYBRID = "hybrid"
 MODE_AI = "ai"
 MODE_TEMPLATE = "template"
 
@@ -53,7 +77,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v5"
+APP_VERSION = "v6"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -108,8 +132,9 @@ def _compute_region_diff(
     mask_abs_rect: Optional[tuple[int, int, int, int]],
     offset_x: int,
     offset_y: int,
+    extra_mask_rects: Optional[list[tuple[int, int, int, int]]] = None,
 ) -> float:
-    """前回と今回で「大きく変わったピクセルの割合（0.0〜1.0、赤枠領域は除外）」を返す。
+    """前回と今回で「大きく変わったピクセルの割合（0.0〜1.0、枠領域は除外）」を返す。
 
     手牌14枚のうち1枚だけ変わった場合でも平均輝度差は小さいため、
     変化したピクセルの割合で判定する。
@@ -134,6 +159,9 @@ def _compute_region_diff(
     diff = np.abs(c - p).mean(axis=2)
     changed = diff >= PIXEL_DIFF_THRESHOLD
 
+    keep = np.ones(diff.shape, dtype=bool)
+    has_mask = False
+
     if mask_abs_rect is not None:
         mx, my, mw, mh = mask_abs_rect
         pad = OVERLAY_PADDING + 8
@@ -146,10 +174,31 @@ def _compute_region_diff(
         sx1 = min(diff.shape[1], (lx1 + step - 1) // step)
         sy1 = min(diff.shape[0], (ly1 + step - 1) // step)
         if sx1 > sx0 and sy1 > sy0:
-            keep = np.ones(diff.shape, dtype=bool)
             keep[sy0:sy1, sx0:sx1] = False
-            if np.any(keep):
-                return float(changed[keep].mean())
+            has_mask = True
+
+    if extra_mask_rects:
+        outer_pad = OVERLAY_PADDING + 8
+        inner_shrink = OVERLAY_BORDER_WIDTH + 6
+        for mx, my, mw, mh in extra_mask_rects:
+            # 青枠の線まわりだけを除外し、牌の内側の変化は引き続き検知する
+            ox0 = max(0, (mx - offset_x - outer_pad - x0) // step)
+            oy0 = max(0, (my - offset_y - outer_pad - y0) // step)
+            ox1 = min(diff.shape[1], (mx - offset_x + mw + outer_pad - x0 + step - 1) // step)
+            oy1 = min(diff.shape[0], (my - offset_y + mh + outer_pad - y0 + step - 1) // step)
+            if ox1 <= ox0 or oy1 <= oy0:
+                continue
+            ix0 = max(0, (mx - offset_x + inner_shrink - x0 + step - 1) // step)
+            iy0 = max(0, (my - offset_y + inner_shrink - y0 + step - 1) // step)
+            ix1 = min(diff.shape[1], (mx - offset_x + mw - inner_shrink - x0) // step)
+            iy1 = min(diff.shape[0], (my - offset_y + mh - inner_shrink - y0) // step)
+            keep[oy0:oy1, ox0:ox1] = False
+            if ix1 > ix0 and iy1 > iy0:
+                keep[iy0:iy1, ix0:ix1] = True
+            has_mask = True
+
+    if has_mask and np.any(keep):
+        return float(changed[keep].mean())
 
     return float(changed.mean())
 
@@ -171,6 +220,7 @@ class MahjongAssistApp:
                 pass
 
         self.overlay = RedFrameOverlay(root)
+        self.call_overlay = RedFrameOverlay(root, border_color=CALL_BORDER_COLOR)
         self.call_banner = CallBannerOverlay(root)
         self.register_window: Optional[TileRegisterWindow] = None
         self.region_window: Optional[RegionSelectorWindow] = None
@@ -191,10 +241,12 @@ class MahjongAssistApp:
         self.templates_dir: Path = self.current_profile.templates_dir
         self.scan_region_path: Path = self.current_profile.scan_region_path
 
-        self.mode_var = tk.StringVar(value=MODE_AI)
+        self.mode_var = tk.StringVar(value=MODE_HYBRID)
         self.auto_scan_var = tk.BooleanVar(value=False)
         self.auto_register_var = tk.BooleanVar(value=False)
         self.game_var = tk.StringVar(value=self.current_profile.name)
+        self._target_yaku_by_label = {label: code for code, label in TARGET_YAKU_CHOICES}
+        self.target_yaku_var = tk.StringVar(value=TARGET_YAKU_CHOICES[0][1])
         self.scan_region: Optional[tuple[int, int, int, int]] = load_scan_region(self.scan_region_path)
         self.model_path: Optional[Path] = resolve_model_path(BASE_DIR, DEFAULT_MODEL_NAME)
 
@@ -202,10 +254,15 @@ class MahjongAssistApp:
         self._auto_job_id: Optional[str] = None
         self._last_frame_bgr: Optional[np.ndarray] = None
         self._last_overlay_rect: Optional[tuple[int, int, int, int]] = None
+        self._last_blue_rects: list[tuple[int, int, int, int]] = []
         self._last_screen_offset: tuple[int, int] = (0, 0)
         self._last_call_analysis: Optional[CallAnalysis] = None
+        self._last_call_codes: list[str] = []
         self._last_call_rects: list[Optional[tuple[int, int, int, int]]] = []
         self._last_call_buttons: CallButtonsDetected = CallButtonsDetected()
+        self._last_discard_analysis: Optional[DiscardAnalysis] = None
+        self._last_discard_codes: list[str] = []
+        self._last_discard_rects: list[Optional[tuple[int, int, int, int]]] = []
 
         self._build_ui()
         self._update_status_line()
@@ -308,6 +365,21 @@ class MahjongAssistApp:
         ).pack(side="left")
         self._refresh_game_combo()
 
+        # 狙う役の指定（おまかせ／特定役）
+        yaku_frame = tk.Frame(self._content, pady=2)
+        yaku_frame.pack(fill="x", pady=(0, 4))
+
+        tk.Label(yaku_frame, text="狙う役：", font=("Meiryo UI", 9)).pack(side="left")
+        self.target_yaku_combo = ttk.Combobox(
+            yaku_frame,
+            textvariable=self.target_yaku_var,
+            values=[label for _code, label in TARGET_YAKU_CHOICES],
+            state="readonly",
+            width=32,
+        )
+        self.target_yaku_combo.pack(side="left")
+        self.target_yaku_combo.bind("<<ComboboxSelected>>", self._on_target_yaku_changed)
+
         # 読み取り方切りかえ＋自動読み込み
         mode_frame = tk.LabelFrame(self._content, text="読み取り方", padx=8, pady=5)
         mode_frame.pack(fill="x", pady=(0, 6))
@@ -317,11 +389,19 @@ class MahjongAssistApp:
 
         tk.Radiobutton(
             mode_row,
+            text="ハイブリッド（AI＋登録画像）",
+            variable=self.mode_var,
+            value=MODE_HYBRID,
+            command=self._on_mode_changed,
+        ).pack(side="left", padx=(0, 10))
+
+        tk.Radiobutton(
+            mode_row,
             text="AIで読む（登録なし）",
             variable=self.mode_var,
             value=MODE_AI,
             command=self._on_mode_changed,
-        ).pack(side="left", padx=(0, 12))
+        ).pack(side="left", padx=(0, 10))
 
         tk.Radiobutton(
             mode_row,
@@ -344,7 +424,7 @@ class MahjongAssistApp:
 
         self.auto_register_check = tk.Checkbutton(
             auto_row,
-            text="未登録の牌を自動登録（AI時・上書きなし）",
+            text="未登録の牌を自動登録（AI・ハイブリッド時／上書きなし）",
             variable=self.auto_register_var,
             command=self._on_toggle_auto_register,
         )
@@ -368,7 +448,7 @@ class MahjongAssistApp:
 
         tk.Button(
             btn_row,
-            text="赤い枠・案内を消す",
+            text="枠・案内を消す",
             command=self._hide_overlay,
             padx=8,
             pady=5,
@@ -479,8 +559,17 @@ class MahjongAssistApp:
 
     def _hide_overlay(self) -> None:
         self._last_overlay_rect = None
+        self._last_blue_rects = []
         self.overlay.hide()
+        self.call_overlay.hide()
         self.call_banner.hide()
+
+    def _current_target_yaku(self) -> str:
+        return self._target_yaku_by_label.get(self.target_yaku_var.get(), TARGET_YAKU_AUTO)
+
+    def _on_target_yaku_changed(self, _event: Optional[tk.Event] = None) -> None:
+        if self.slots:
+            self._recalculate_from_slots(keep_notes=True, buttons=self._last_call_buttons)
 
     def _refresh_game_combo(self) -> None:
         profiles = self.profile_store.list_profiles()
@@ -507,8 +596,12 @@ class MahjongAssistApp:
         self.scan_region = load_scan_region(self.scan_region_path)
         self._last_frame_bgr = None
         self._last_call_analysis = None
+        self._last_call_codes = []
         self._last_call_rects = []
         self._last_call_buttons = CallButtonsDetected()
+        self._last_discard_analysis = None
+        self._last_discard_codes = []
+        self._last_discard_rects = []
         self._refresh_game_combo()
         self._update_status_line()
         self._on_mode_changed(silent_if_has_result=True)
@@ -629,7 +722,20 @@ class MahjongAssistApp:
     def _on_mode_changed(self, silent_if_has_result: bool = False) -> None:
         if silent_if_has_result and self.slots:
             return
-        if self.mode_var.get() == MODE_AI:
+        mode = self.mode_var.get()
+        if mode == MODE_HYBRID:
+            if self.model_path is None:
+                self.headline_label.config(fg="#c01c28")
+                self.headline_text.set("AIモデルが見つかりません")
+                self.summary_text.set("models フォルダに ONNX モデルを置くか、「登録した画像で読む」を選んでください。")
+            else:
+                self.headline_label.config(fg="#1f2328")
+                self.headline_text.set("ハイブリッド（AI＋登録画像）を選んでいます")
+                self.summary_text.set(
+                    "AIで素早く場所を見つけ、登録した画像がある牌は正確に判定します。"
+                    "（登録0枚でもそのまま動きます）"
+                )
+        elif mode == MODE_AI:
             if self.model_path is None:
                 self.headline_label.config(fg="#c01c28")
                 self.headline_text.set("AIモデルが見つかりません")
@@ -651,10 +757,10 @@ class MahjongAssistApp:
                 self.summary_text.set("まだ牌の画像が登録されていません。「牌の画像を登録する」から登録してください。")
 
     def _on_toggle_auto_register(self) -> None:
-        if self.auto_register_var.get() and self.mode_var.get() != MODE_AI:
+        if self.auto_register_var.get() and self.mode_var.get() not in (MODE_HYBRID, MODE_AI):
             messagebox.showinfo(
                 "お知らせ",
-                "自動登録は「AIで読む（登録なし）」を選んでいるときに動きます。\n"
+                "自動登録は「ハイブリッド（AI＋登録画像）」または「AIで読む（登録なし）」を選んでいるときに動きます。\n"
                 "未登録の牌だけ自動で保存し、登録済みの牌は上書きしません。",
                 parent=self.root,
             )
@@ -683,7 +789,10 @@ class MahjongAssistApp:
             self._auto_job_id = None
 
     def _next_auto_interval_ms(self) -> int:
-        if self._last_call_analysis is not None and has_registered_call_buttons(self.templates_dir):
+        if (
+            self._last_call_analysis is not None
+            or self._last_discard_analysis is not None
+        ) and has_registered_call_buttons(self.templates_dir):
             return CALL_BUTTON_CHECK_INTERVAL_MS
         return AUTO_SCAN_INTERVAL_MS
 
@@ -713,25 +822,43 @@ class MahjongAssistApp:
                 self._last_overlay_rect,
                 peek.offset_x,
                 peek.offset_y,
+                extra_mask_rects=self._last_blue_rects,
             )
             if diff < FRAME_CHANGE_RATIO_THRESHOLD:
-                # 手牌に変化がない間も、鳴きボタンの出現／消滅だけはすぐ反映する
-                if self._last_call_analysis is not None and has_registered_call_buttons(self.templates_dir):
+                # 手牌に変化がない間も、鳴き・リーチ・ロンボタンの出現／消滅だけはすぐ反映する
+                if (
+                    self._last_call_analysis is not None
+                    or self._last_discard_analysis is not None
+                ) and has_registered_call_buttons(self.templates_dir):
                     buttons = detect_call_buttons(peek, self.templates_dir)
                     if buttons != self._last_call_buttons:
                         self._last_call_buttons = buttons
-                        self._update_call_banner(
-                            self._last_call_analysis,
-                            self._last_call_rects,
-                            buttons,
-                        )
+                        if self._last_call_analysis is not None:
+                            self._update_call_banner(
+                                self._last_call_analysis,
+                                self._last_call_codes,
+                                self._last_call_rects,
+                                buttons,
+                            )
+                        elif self._last_discard_analysis is not None:
+                            self._update_discard_overlays(
+                                self._last_discard_analysis,
+                                self._last_discard_codes,
+                                self._last_discard_rects,
+                                buttons,
+                            )
                 self._schedule_auto_scan(self._next_auto_interval_ms())
                 return
 
         # 画面に変化があったときだけ、重ね表示を一瞬消してクリーンに撮り直して読み取る
-        had_overlay = self._last_overlay_rect is not None or self.call_banner.is_visible()
+        had_overlay = (
+            self._last_overlay_rect is not None
+            or self.call_overlay.is_visible()
+            or self.call_banner.is_visible()
+        )
         if had_overlay:
             self.overlay.hide()
+            self.call_overlay.hide()
             self.call_banner.hide()
             self.root.after(120, self._run_auto_capture_and_read)
         else:
@@ -748,7 +875,7 @@ class MahjongAssistApp:
         self._start_background_reading(captured)
 
     def _check_ready_for_scan(self, show_dialog: bool) -> bool:
-        if self.mode_var.get() == MODE_AI:
+        if self.mode_var.get() in (MODE_HYBRID, MODE_AI):
             self.model_path = resolve_model_path(BASE_DIR, DEFAULT_MODEL_NAME)
             if self.model_path is None:
                 if show_dialog:
@@ -895,9 +1022,12 @@ class MahjongAssistApp:
         if show_progress_text:
             self.headline_label.config(fg="#1a5fb4")
             self.headline_text.set("読み取り中…")
-            self.summary_text.set(
-                "AIで牌を読み取っています…" if mode == MODE_AI else "登録した画像で牌を読み取っています…（数秒かかることがあります）"
-            )
+            if mode == MODE_HYBRID:
+                self.summary_text.set("ハイブリッド（AI＋登録画像）で牌を読み取っています…")
+            elif mode == MODE_AI:
+                self.summary_text.set("AIで牌を読み取っています…")
+            else:
+                self.summary_text.set("登録した画像で牌を読み取っています…")
 
         result_box: dict[str, object] = {
             "mode": mode,
@@ -906,7 +1036,16 @@ class MahjongAssistApp:
 
         def work() -> None:
             try:
-                if mode == MODE_AI:
+                if mode == MODE_HYBRID:
+                    if model_path is None:
+                        raise RuntimeError("AIモデルが見つかりません。")
+                    result_box["reading"] = recognize_hand_hybrid(
+                        captured,
+                        model_path,
+                        templates_dir,
+                        search_region=region,
+                    )
+                elif mode == MODE_AI:
                     if model_path is None:
                         raise RuntimeError("AIモデルが見つかりません。")
                     result_box["reading"] = recognize_hand_ai(
@@ -919,6 +1058,7 @@ class MahjongAssistApp:
                         captured,
                         templates_dir,
                         search_region=region,
+                        use_band_hint=True,
                     )
                 if has_registered_call_buttons(templates_dir):
                     result_box["buttons"] = detect_call_buttons(captured, templates_dir)
@@ -989,7 +1129,7 @@ class MahjongAssistApp:
         if (
             detected
             and self.auto_register_var.get()
-            and scan_mode == MODE_AI
+            and scan_mode in (MODE_HYBRID, MODE_AI)
             and scan_templates_dir == self.templates_dir
             and self._last_frame_bgr is not None
         ):
@@ -1013,12 +1153,16 @@ class MahjongAssistApp:
         if not detected:
             self._hide_overlay()
             self._last_call_analysis = None
+            self._last_call_codes = []
             self._last_call_rects = []
             self._last_call_buttons = CallButtonsDetected()
+            self._last_discard_analysis = None
+            self._last_discard_codes = []
+            self._last_discard_rects = []
             self._reading_notes = []
             self.headline_label.config(fg="#c01c28")
             self.headline_text.set("牌が見つかりませんでした")
-            if self.mode_var.get() == MODE_AI:
+            if self.mode_var.get() in (MODE_HYBRID, MODE_AI):
                 self.summary_text.set(
                     "・ゲームの画面がメインのモニターに映っているか\n"
                     "・「読み取り範囲を設定」で手牌だけを囲むとうまく読めることがあります"
@@ -1041,6 +1185,11 @@ class MahjongAssistApp:
             notes.append(
                 f"※手牌の右に離れて並んだ牌が {reading.side_tiles} 枚あったので、"
                 "鳴いた牌とみなして外しました。"
+            )
+        if len(reading.tiles) in (2, 4, 5, 7, 8, 10, 11) and not reading.side_tiles:
+            notes.append(
+                f"※手牌が {len(reading.tiles)} 枚でしたが、鳴いた牌は見つかりませんでした。"
+                "鳴いていないなら読みもれなので、「牌を1枚追加する」で足してください。"
             )
         if reading.other_tiles:
             notes.append(
@@ -1158,20 +1307,23 @@ class MahjongAssistApp:
             active_codes.append(tile.code)
             active_rects.append(slot.rect)
 
+        target_yaku = self._current_target_yaku()
         if len(active_codes) in CALL_HAND_COUNTS:
-            call_analysis = analyze_calls(active_codes)
+            call_analysis = analyze_calls(active_codes, target_yaku=target_yaku)
             self._show_call_analysis(
                 call_analysis,
+                active_codes,
                 active_rects,
                 buttons=buttons if buttons is not None else CallButtonsDetected(),
             )
             return
 
         self._last_call_analysis = None
+        self._last_call_codes = []
         self._last_call_rects = []
         self._last_call_buttons = CallButtonsDetected()
-        analysis = calculate_best_discard(active_codes)
-        self._show_analysis(analysis, active_rects)
+        analysis = calculate_best_discard(active_codes, target_yaku=target_yaku)
+        self._show_analysis(analysis, active_rects, active_codes=active_codes, buttons=buttons)
 
     def _pick_banner_anchor(
         self,
@@ -1196,24 +1348,103 @@ class MahjongAssistApp:
         after_txt = "テンパイ" if opt.shanten_after == 0 else f"{opt.shanten_after}向聴"
         return f"  ・{target} → {discard}切りで{after_txt}（{opt.reason}）"
 
+    @staticmethod
+    def _pick_call_highlight_rects(
+        analysis: CallAnalysis,
+        active_codes: list[str],
+        active_rects: list[Optional[tuple[int, int, int, int]]],
+        buttons: CallButtonsDetected,
+    ) -> list[tuple[tuple[int, int, int, int], str]]:
+        """鳴きに使える手牌と枠色を返す（ポン=青／チー=緑）。"""
+        if buttons.has_ron or analysis.current_shanten <= 0:
+            return []
+        if buttons.any_detected:
+            pon_opts = analysis.pon_options[:3] if buttons.has_pon else []
+            chi_opts = analysis.chi_options[:3] if buttons.has_chi else []
+        else:
+            pon_opts = analysis.pon_options[:3]
+            chi_opts = analysis.chi_options[:3]
+        if not pon_opts and not chi_opts:
+            return []
+
+        slots_by_index: dict[int, list[int]] = {}
+        for slot_idx, (code, rect) in enumerate(zip(active_codes, active_rects)):
+            if rect is None:
+                continue
+            tile = TILE_BY_LABEL.get(code_to_label(code))
+            if tile is None:
+                continue
+            slots_by_index.setdefault(tile.index_34, []).append(slot_idx)
+
+        slot_colors: dict[int, str] = {}
+        # チー（緑）を先に塗り、同じ牌がポンにも重なる場合はポン（青）を優先する
+        for opt in chi_opts:
+            u1, u2 = opt.use_indices_34
+            for u in (u1, u2):
+                candidates = slots_by_index.get(u, [])
+                if candidates:
+                    slot_colors[candidates[0]] = CHI_BORDER_COLOR
+        for opt in pon_opts:
+            u1, _u2 = opt.use_indices_34
+            for slot_idx in slots_by_index.get(u1, [])[:2]:
+                slot_colors[slot_idx] = PON_BORDER_COLOR
+
+        return [
+            (active_rects[i], slot_colors[i])
+            for i in sorted(slot_colors)
+            if active_rects[i] is not None
+        ]
+
     def _update_call_banner(
         self,
         analysis: CallAnalysis,
+        active_codes: list[str],
         active_rects: list[Optional[tuple[int, int, int, int]]],
         buttons: CallButtonsDetected,
     ) -> None:
         anchor_x, anchor_y, place_above, min_x, min_y = self._pick_banner_anchor(active_rects)
+
+        # 最優先：ロンボタン検知時は他の鳴き枠を消して大きく知らせる
+        if buttons.has_ron:
+            self._last_blue_rects = []
+            self.call_overlay.hide()
+            self.call_banner.show_message(
+                title="ロンしよう！（上がり！）",
+                subtitle="ロンボタンを押して上がりましょう！",
+                accent_color="#e66100",
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                place_above=place_above,
+                min_x=min_x,
+                min_y=min_y,
+                emphasized=True,
+            )
+            return
+
+        colored_rects = self._pick_call_highlight_rects(analysis, active_codes, active_rects, buttons)
+        if colored_rects:
+            self._last_blue_rects = [rect for rect, _c in colored_rects]
+            self.call_overlay.show_colored_rects(colored_rects)
+        else:
+            self._last_blue_rects = []
+            self.call_overlay.hide()
+
         pon = analysis.pon_options
         chi = analysis.chi_options
 
-        # ゲームの「ポン」「チー」ボタンが見えているときは大きく強調して知らせる
+        # ゲームの「ポン」「チー」「カン」ボタンが見えているときは大きく強調して知らせる
         if buttons.any_detected:
             pon_ok = pon if buttons.has_pon else []
             chi_ok = chi if buttons.has_chi else []
             if analysis.current_shanten <= 0 or (not pon_ok and not chi_ok):
-                sub = "テンパイ中（鳴かず待ち）" if analysis.current_shanten <= 0 else "今は鳴かずに進めるのがおすすめ"
+                if buttons.has_kan and not buttons.has_pon and not buttons.has_chi:
+                    title = "カンはしない（スルー）"
+                    sub = "相手からのカンは損になりやすいためスルーがおすすめ"
+                else:
+                    title = "今はスルー（鳴かない）"
+                    sub = "テンパイ中（鳴かず待ち）" if analysis.current_shanten <= 0 else "今は鳴かずに進めるのがおすすめ"
                 self.call_banner.show_message(
-                    title="今はスルー（鳴かない）",
+                    title=title,
                     subtitle=sub,
                     accent_color="#e01b24",
                     anchor_x=anchor_x,
@@ -1229,10 +1460,13 @@ class MahjongAssistApp:
             chi_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in chi_ok[:3])
             if pon_ok and chi_ok:
                 title = f"ポン：{pon_names} ／ チー：{chi_names} OK！（それ以外はスルー）"
+                accent = PON_BORDER_COLOR
             elif pon_ok:
                 title = f"{pon_names}ならポンOK！（それ以外はスルー）"
+                accent = PON_BORDER_COLOR
             else:
                 title = f"{chi_names}ならチーOK！（それ以外はスルー）"
+                accent = CHI_BORDER_COLOR
 
             first_opt = pon_ok[0] if pon_ok else chi_ok[0]
             first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
@@ -1241,7 +1475,7 @@ class MahjongAssistApp:
             self.call_banner.show_message(
                 title=title,
                 subtitle=f"{first_target} → {first_discard}切りで{first_after}（{first_opt.reason}）",
-                accent_color="#1c71d8",
+                accent_color=accent,
                 anchor_x=anchor_x,
                 anchor_y=anchor_y,
                 place_above=place_above,
@@ -1253,8 +1487,14 @@ class MahjongAssistApp:
 
         # ボタン未検出時は控えめに表示
         if analysis.current_shanten <= 0:
+            if analysis.winning_tiles:
+                waits = "・".join(index_34_to_label(w).split("（")[0] for w in analysis.winning_tiles[:4])
+                wait_suffix = " など" if len(analysis.winning_tiles) > 4 else ""
+                banner_title = f"テンパイ中（{waits}{wait_suffix}が出たらロン！）"
+            else:
+                banner_title = "テンパイ中（鳴かず待ち）"
             self.call_banner.show_message(
-                title="テンパイ中（鳴かず待ち）",
+                title=banner_title,
                 subtitle="",
                 accent_color="#26a269",
                 anchor_x=anchor_x,
@@ -1267,27 +1507,21 @@ class MahjongAssistApp:
             return
 
         if not pon and not chi:
-            self.call_banner.show_message(
-                title="今は鳴かない（スルー）",
-                subtitle="",
-                accent_color="#6e7781",
-                anchor_x=anchor_x,
-                anchor_y=anchor_y,
-                place_above=place_above,
-                min_x=min_x,
-                min_y=min_y,
-                emphasized=False,
-            )
+            # 鳴きボタンが出ておらず、鳴いてよい牌もないときはゲーム画面を邪魔しないよう隠す
+            self.call_banner.hide()
             return
 
         pon_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in pon[:3])
         chi_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in chi[:3])
         if pon and chi:
             title = f"ポン：{pon_names} ／ チー：{chi_names}"
+            accent = PON_BORDER_COLOR
         elif pon:
             title = f"ポンしてよい牌：{pon_names}"
+            accent = PON_BORDER_COLOR
         else:
             title = f"チーしてよい牌（左から）：{chi_names}"
+            accent = CHI_BORDER_COLOR
 
         first_opt = pon[0] if pon else chi[0]
         first_target = index_34_to_label(first_opt.target_index_34).split("（")[0]
@@ -1296,7 +1530,7 @@ class MahjongAssistApp:
         self.call_banner.show_message(
             title=title,
             subtitle=f"{first_target} → {first_discard}切りで{first_after}（{first_opt.reason}）",
-            accent_color="#3584e4",
+            accent_color=accent,
             anchor_x=anchor_x,
             anchor_y=anchor_y,
             place_above=place_above,
@@ -1308,11 +1542,13 @@ class MahjongAssistApp:
     def _show_call_analysis(
         self,
         analysis: CallAnalysis,
+        active_codes: list[str],
         active_rects: list[Optional[tuple[int, int, int, int]]],
         buttons: Optional[CallButtonsDetected] = None,
     ) -> None:
         if analysis.error_message is not None:
             self._last_call_analysis = None
+            self._last_call_codes = []
             self._last_call_rects = []
             self._last_call_buttons = CallButtonsDetected()
             self.headline_label.config(fg="#c01c28")
@@ -1323,18 +1559,26 @@ class MahjongAssistApp:
 
         btns = buttons if buttons is not None else CallButtonsDetected()
         self._last_call_analysis = analysis
+        self._last_call_codes = list(active_codes)
         self._last_call_rects = list(active_rects)
         self._last_call_buttons = btns
+        self._last_discard_analysis = None
+        self._last_discard_codes = []
+        self._last_discard_rects = []
 
         if analysis.current_shanten <= 0:
             self.headline_label.config(fg="#26a269")
             self.headline_text.set("テンパイ中（鳴かずに上がり待ちがおすすめ）")
-            self.summary_text.set(
-                f"今の状態：{_format_shanten(analysis.current_shanten)}\n"
-                "鳴いていないならリーチも検討できます。牌を引いたら切る牌を計算します。"
-            )
+            summary_lines = [f"今の状態：{_format_shanten(analysis.current_shanten)}"]
+            if analysis.winning_tiles:
+                waits = "・".join(index_34_to_label(w).split("（")[0] for w in analysis.winning_tiles[:6])
+                wait_suffix = " など" if len(analysis.winning_tiles) > 6 else ""
+                summary_lines.append(f"待ち：{waits}{wait_suffix} → 相手から出たらロン！")
+            else:
+                summary_lines.append("鳴いていないならリーチも検討できます。牌を引いたら切る牌を計算します。")
+            self.summary_text.set("\n".join(summary_lines))
             self.detail_text.set("\n".join(self._reading_notes))
-            self._update_call_banner(analysis, active_rects, btns)
+            self._update_call_banner(analysis, active_codes, active_rects, btns)
             return
 
         pon = analysis.pon_options
@@ -1348,7 +1592,7 @@ class MahjongAssistApp:
                 "（読み取りもれは「牌を1枚追加する」で足せます）"
             )
             self.detail_text.set("\n".join(self._reading_notes))
-            self._update_call_banner(analysis, active_rects, btns)
+            self._update_call_banner(analysis, active_codes, active_rects, btns)
             return
 
         pon_names = "・".join(index_34_to_label(o.target_index_34).split("（")[0] for o in pon[:3])
@@ -1371,7 +1615,7 @@ class MahjongAssistApp:
         self.headline_label.config(fg="#1a5fb4")
         self.headline_text.set(headline)
         self.summary_text.set("\n".join(summary_lines))
-        self._update_call_banner(analysis, active_rects, btns)
+        self._update_call_banner(analysis, active_codes, active_rects, btns)
 
         detail_lines: list[str] = []
         if len(pon) > 2:
@@ -1387,12 +1631,141 @@ class MahjongAssistApp:
             detail_lines.extend(self._reading_notes)
         self.detail_text.set("\n".join(detail_lines))
 
+    def _update_discard_overlays(
+        self,
+        analysis: DiscardAnalysis,
+        active_codes: list[str],
+        active_rects: list[Optional[tuple[int, int, int, int]]],
+        buttons: CallButtonsDetected,
+    ) -> list[str]:
+        """自分の手番でのロン・カン（ピンク枠）・リーチ案内を表示し、追記する要約行を返す。"""
+        extra_lines: list[str] = []
+        best = analysis.best_candidate
+        if best is None:
+            self._last_blue_rects = []
+            self.call_overlay.hide()
+            self.call_banner.hide()
+            return extra_lines
+
+        anchor_x, anchor_y, place_above, min_x, min_y = self._pick_banner_anchor(active_rects)
+        is_closed = len(active_codes) == 14
+
+        # 優先1：ロンボタン検知
+        if buttons.has_ron:
+            self._last_blue_rects = []
+            self.call_overlay.hide()
+            self.call_banner.show_message(
+                title="ロンしよう！（上がり！）",
+                subtitle="ロンボタンを押して上がりましょう！",
+                accent_color="#e66100",
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                place_above=place_above,
+                min_x=min_x,
+                min_y=min_y,
+                emphasized=True,
+            )
+            return extra_lines
+
+        # 優先2：暗カンOK（ピンク枠。門前限定の役を指定しているときは勧めない）
+        if self._current_target_yaku() in (TARGET_YAKU_CHIITOI, TARGET_YAKU_KOKUSHI):
+            ankan_opts: list[AnkanOption] = []
+        else:
+            ankan_opts = analyze_ankan(active_codes) if active_codes else []
+        ankan_ok = [o for o in ankan_opts if o.is_recommended]
+        if ankan_ok and active_codes:
+            names = "・".join(index_34_to_label(o.tile_index_34).split("（")[0] for o in ankan_ok[:2])
+            extra_lines.append(f"カンOK：{names}（{ankan_ok[0].reason}）")
+            ok_indices = {o.tile_index_34 for o in ankan_ok}
+            kan_rects: list[tuple[int, int, int, int]] = []
+            for code, rect in zip(active_codes, active_rects):
+                if rect is None:
+                    continue
+                tile = TILE_BY_LABEL.get(code_to_label(code))
+                if tile is not None and tile.index_34 in ok_indices:
+                    kan_rects.append(rect)
+            if kan_rects:
+                self._last_blue_rects = kan_rects
+                self.call_overlay.show_rects(kan_rects, color=KAN_BORDER_COLOR)
+            else:
+                self._last_blue_rects = []
+                self.call_overlay.hide()
+            self.call_banner.show_message(
+                title=f"{names}はカンOK！" if buttons.has_kan else f"{names}はカンしてOK",
+                subtitle=ankan_ok[0].reason,
+                accent_color=KAN_BORDER_COLOR,
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                place_above=place_above,
+                min_x=min_x,
+                min_y=min_y,
+                emphasized=buttons.has_kan,
+            )
+            return extra_lines
+
+        # 優先3：形を崩す／遠いカンボタン検知
+        if buttons.has_kan:
+            self._last_blue_rects = []
+            self.call_overlay.hide()
+            self.call_banner.show_message(
+                title="カンはしない（そのまま切る）",
+                subtitle=ankan_opts[0].reason if ankan_opts else "今はカンせず、赤い枠の牌を切るのが安全",
+                accent_color="#e01b24",
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                place_above=place_above,
+                min_x=min_x,
+                min_y=min_y,
+                emphasized=True,
+            )
+            return extra_lines
+
+        # 優先4：門前14枚テンパイ、またはリーチボタン検知
+        if is_closed and (best.shanten_after == 0 or buttons.has_riichi):
+            self._last_blue_rects = []
+            self.call_overlay.hide()
+            if buttons.has_riichi:
+                self.call_banner.show_message(
+                    title="リーチしよう！（赤い枠の牌を切る）",
+                    subtitle=analysis.strategy_note,
+                    accent_color="#e66100",
+                    anchor_x=anchor_x,
+                    anchor_y=anchor_y,
+                    place_above=place_above,
+                    min_x=min_x,
+                    min_y=min_y,
+                    emphasized=True,
+                )
+            else:
+                self.call_banner.show_message(
+                    title="リーチOK！（赤い枠の牌を切る）",
+                    subtitle=analysis.strategy_note,
+                    accent_color="#e66100",
+                    anchor_x=anchor_x,
+                    anchor_y=anchor_y,
+                    place_above=place_above,
+                    min_x=min_x,
+                    min_y=min_y,
+                    emphasized=False,
+                )
+            return extra_lines
+
+        self._last_blue_rects = []
+        self.call_overlay.hide()
+        self.call_banner.hide()
+        return extra_lines
+
     def _show_analysis(
         self,
         analysis: DiscardAnalysis,
         active_rects: list[Optional[tuple[int, int, int, int]]],
+        active_codes: Optional[list[str]] = None,
+        buttons: Optional[CallButtonsDetected] = None,
     ) -> None:
         if analysis.error_message is not None:
+            self._last_discard_analysis = None
+            self._last_discard_codes = []
+            self._last_discard_rects = []
             self.headline_label.config(fg="#c01c28")
             self.headline_text.set("手牌を直してから再計算してください")
             self.summary_text.set(analysis.error_message)
@@ -1400,6 +1773,9 @@ class MahjongAssistApp:
             return
 
         if analysis.is_agari:
+            self._last_discard_analysis = None
+            self._last_discard_codes = []
+            self._last_discard_rects = []
             self.headline_label.config(fg="#26a269")
             self.headline_text.set("すでに上がり（和了）の形です！")
             self.summary_text.set("今の状態：上がり（和了）")
@@ -1408,11 +1784,21 @@ class MahjongAssistApp:
 
         best = analysis.best_candidate
         if best is None:
+            self._last_discard_analysis = None
+            self._last_discard_codes = []
+            self._last_discard_rects = []
             self.headline_label.config(fg="#1f2328")
             self.headline_text.set("おすすめの切る牌が見つかりませんでした")
             self.summary_text.set("")
             self.detail_text.set("\n".join(self._reading_notes))
             return
+
+        btns = buttons if buttons is not None else CallButtonsDetected()
+        codes = list(active_codes) if active_codes is not None else []
+        self._last_discard_analysis = analysis
+        self._last_discard_codes = codes
+        self._last_discard_rects = list(active_rects)
+        self._last_call_buttons = btns
 
         useful_labels = [index_34_to_label(i) for i in best.useful_tile_indices]
         if len(useful_labels) > 8:
@@ -1433,6 +1819,9 @@ class MahjongAssistApp:
             f"切ったあと：{_format_shanten(best.shanten_after)} ／ "
             f"手が進む牌（受け入れ）：{best.ukeire_count}枚（{useful_text}）"
         )
+
+        extra_lines = self._update_discard_overlays(analysis, codes, active_rects, btns)
+        summary_lines.extend(extra_lines)
         self.summary_text.set("\n".join(summary_lines))
 
         detail_lines: list[str] = []
@@ -1464,6 +1853,7 @@ class MahjongAssistApp:
     def _on_close(self) -> None:
         self._cancel_auto_scan()
         self.overlay.destroy()
+        self.call_overlay.destroy()
         self.call_banner.destroy()
         self.root.destroy()
 
