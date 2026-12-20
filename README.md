@@ -1,6 +1,15 @@
-# 麻雀アシスト（オフライン練習用）
+# 麻雀アシスト（オフライン練習用・試作版）
 
-練習用の麻雀ゲームの画面を見て、**今切るべき牌**をゲーム画面の上に**赤い枠**で教えてくれる Windows 用ソフトです。麻雀を覚えたい初心者が、CPU 対戦で練習するためのものです。
+麻雀の「何切る」を教えてくれる、初心者向けのオフライン練習ソフトです（Windows 用）。
+ゲーム画面を画像認識して手牌を読み取り、牌効率から計算したおすすめの打牌（**今切るべき牌**）を、ゲーム画面の上に**赤い枠**で表示します。ポン・チーの目安も出します。外部の API は使わず、無料で、すべて PC の中で動きます。
+
+Offline riichi mahjong practice assistant for Windows (prototype): it reads your hand tiles from the game screen with image recognition and shows the suggested discard with a red frame. For offline practice against CPU players only.
+
+> **試作版です。** Windows の実機や、市販・フリーの麻雀ゲームの本物の画面での動きは、まだ確かめていません。
+
+![テスト用の合成画面で動かしたときの例：画面の上に「今切るべき牌」が出て、手牌の二索に赤い枠が付いている](docs/screenshot.png)
+
+*テスト用の合成画面（このリポジトリの自己テストで使う、自作の牌の絵）で動かした例です。実際のゲームの画面ではありません。*
 
 > **注意：オフライン・CPU対戦の練習専用です。** 雀魂などのオンライン対人戦では使わないでください。
 > 画面を見るだけで動き、ゲームの通信をのぞいたり、ゲームのメモリを読んだりはしません。外部の API も使わず、すべて PC の中で動きます。
@@ -97,6 +106,8 @@ mahjong-assist/
 ├── README.md                  # この説明書
 ├── requirements.txt           # 使うPythonライブラリの一覧
 ├── VERSION                    # 版の番号（exe の名前に使う）
+├── docs/
+│   └── screenshot.png         # README の画面の例（テスト用の合成画面。ゲームの画像ではない）
 ├── .github/workflows/build-exe.yml  # GitHub で exe を作る設定（models・assets を同梱）
 ├── assets/
 │   └── app_icon.ico           # Windows用アプリアイコン（完全オリジナル）

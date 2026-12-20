@@ -24,3 +24,6 @@ data/games.json
 data/games/
 data/screenshots/
 *.png
+
+# README の画面の例（テスト用の合成画面。ゲームの画像ではない）
+!docs/screenshot.png
