@@ -1,0 +1,5 @@
+mahjong==2.3.0
+opencv-python==5.1.0.95
+mss==10.2.0
+Pillow==13.0.0
+numpy==2.5.5

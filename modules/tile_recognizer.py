@@ -1,0 +1,375 @@
+"""③ 牌の読み取りモジュール（OpenCVのテンプレートマッチングを使用）。
+
+画面全体から登録済みの牌を探したあと、
+「同じ高さ・同じ大きさで横に並んだ牌の列」を手牌として選びます。
+これで捨て牌（河）や、似た模様への誤反応を手牌に混ぜないようにしています。
+"""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from modules.screen_capture import CapturedScreen
+from tiles import TILE_BY_CODE
+
+# 牌を登録したときと画面の大きさが違う場合に試す倍率（1.0を最初に試す）
+FALLBACK_SCALES = (0.9, 1.1, 0.8, 1.25, 0.7, 1.4, 0.6, 1.6, 0.5)
+# 倍率1.0の手牌の列がこの枚数より少ないときだけ、ほかの倍率も試す
+MIN_ROW_FOR_SCALE_1 = 8
+# 粗い探索で使う縮小率と、候補を残す一致度の下げ幅
+COARSE_FACTOR = 0.5
+COARSE_MIN_SIDE = 16
+COARSE_MARGIN = 0.15
+REFINE_RADIUS = 3
+# 2枚の重なりがこれ以上なら、一致度の低い方を消す
+OVERLAP_LIMIT = 0.3
+
+# 前回うまく読めた倍率（ソフトを閉じるまで覚えておき、次は最初に試す）
+_last_good_scale = 1.0
+
+
+@dataclass
+class DetectedTile:
+    """画面から見つけた1枚の牌の情報。"""
+
+    code: str    # 牌コード（例: "1m", "0p"）
+    x: int       # 画面上の左上X座標（モニターのオフセット加算済み）
+    y: int       # 画面上の左上Y座標（モニターのオフセット加算済み）
+    width: int   # 牌の幅（ピクセル）
+    height: int  # 牌の高さ（ピクセル）
+    score: float # 一致度（0.0〜1.0、高いほど似ている）
+
+
+@dataclass
+class HandReading:
+    """手牌の読み取り結果。"""
+
+    tiles: list[DetectedTile]
+    scale: float = 1.0       # 登録した牌に対する画面の大きさの倍率
+    side_tiles: int = 0      # 手牌の右に離れて並んでいた牌（鳴いた牌とみなして外した）の枚数
+    other_tiles: int = 0     # 手牌の列以外で見つかった牌（河など）の枚数
+    all_found: list[DetectedTile] = field(default_factory=list)
+
+
+def load_templates(templates_dir: Path) -> dict[str, np.ndarray]:
+    """保存済みの牌画像（BGRカラー）を読み込む。
+
+    Windowsの日本語を含むフォルダ名でも確実に読めるよう、
+    cv2.imread ではなく bytes 読み込み + cv2.imdecode を使う。
+    また、赤ドラと通常の5を見分けるためグレースケールにはしない。
+    """
+    templates: dict[str, np.ndarray] = {}
+    if not templates_dir.exists():
+        return templates
+
+    for path in templates_dir.glob("*.png"):
+        code = path.stem
+        if code not in TILE_BY_CODE:
+            continue
+        raw_bytes = path.read_bytes()
+        if not raw_bytes:
+            continue
+        buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+        image = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if image is not None:
+            templates[code] = image
+
+    return templates
+
+
+def _overlap_ratio(a: DetectedTile, b: DetectedTile) -> float:
+    """2枚の重なった面積を、小さい方の面積で割った値（0〜1）。"""
+    ix = max(0, min(a.x + a.width, b.x + b.width) - max(a.x, b.x))
+    iy = max(0, min(a.y + a.height, b.y + b.height) - max(a.y, b.y))
+    inter = ix * iy
+    if inter == 0:
+        return 0.0
+    smaller = min(a.width * a.height, b.width * b.height)
+    return inter / smaller if smaller > 0 else 0.0
+
+
+def _apply_nms(
+    candidates: list[DetectedTile],
+    overlap_threshold: float = OVERLAP_LIMIT,
+    limit: Optional[int] = None,
+) -> list[DetectedTile]:
+    """一致度が高い順に並べて、重なった候補を除外する。
+
+    2枚の牌にまたがる位置の誤検出（例: 1萬と2萬の間に2索が出る）も消せるよう、
+    「小さい方の面積に対する重なり」で判定する。
+    """
+    ordered = sorted(candidates, key=lambda t: t.score, reverse=True)
+    selected: list[DetectedTile] = []
+    for cand in ordered:
+        if any(_overlap_ratio(cand, kept) >= overlap_threshold for kept in selected):
+            continue
+        selected.append(cand)
+        if limit is not None and len(selected) >= limit:
+            break
+    return selected
+
+
+def _local_peaks(
+    result: np.ndarray,
+    threshold: float,
+    limit: int,
+    tpl_w: int,
+    tpl_h: int,
+) -> list[tuple[int, int, float]]:
+    """一致度の地図から、しきい値以上の山の頂上だけを取り出す。"""
+    if result.size == 0:
+        return []
+    kernel_w = max(3, (tpl_w // 2) | 1)
+    kernel_h = max(3, (tpl_h // 2) | 1)
+    dilated = cv2.dilate(result, np.ones((kernel_h, kernel_w), np.uint8))
+    mask = (result >= threshold) & (result >= dilated)
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return []
+    scores = result[ys, xs]
+    if scores.size > limit:
+        top = np.argpartition(scores, -limit)[-limit:]
+        ys, xs, scores = ys[top], xs[top], scores[top]
+    return [
+        (int(x), int(y), float(s))
+        for x, y, s in zip(xs.tolist(), ys.tolist(), scores.tolist())
+    ]
+
+
+def _find_one_template(
+    screen_bgr: np.ndarray,
+    screen_coarse: np.ndarray,
+    template_bgr: np.ndarray,
+    code: str,
+    threshold: float,
+    max_candidates: int,
+) -> list[DetectedTile]:
+    """1種類の牌を画面から探す（縮小画像で候補を出し、元の大きさで確かめる）。"""
+    tpl_h, tpl_w = template_bgr.shape[:2]
+    scr_h, scr_w = screen_bgr.shape[:2]
+    if tpl_h == 0 or tpl_w == 0 or tpl_h > scr_h or tpl_w > scr_w:
+        return []
+
+    found: list[DetectedTile] = []
+
+    if min(tpl_h, tpl_w) * COARSE_FACTOR < COARSE_MIN_SIDE:
+        # 牌が小さいときは縮小せずにそのまま探す
+        result = cv2.matchTemplate(screen_bgr, template_bgr, cv2.TM_CCOEFF_NORMED)
+        for x, y, score in _local_peaks(result, threshold, max_candidates, tpl_w, tpl_h):
+            found.append(DetectedTile(code, x, y, tpl_w, tpl_h, score))
+        return found
+
+    small_tpl = cv2.resize(
+        template_bgr,
+        (max(1, int(round(tpl_w * COARSE_FACTOR))), max(1, int(round(tpl_h * COARSE_FACTOR)))),
+        interpolation=cv2.INTER_AREA,
+    )
+    if small_tpl.shape[0] > screen_coarse.shape[0] or small_tpl.shape[1] > screen_coarse.shape[1]:
+        return []
+    coarse = cv2.matchTemplate(screen_coarse, small_tpl, cv2.TM_CCOEFF_NORMED)
+    coarse_points = _local_peaks(
+        coarse,
+        threshold - COARSE_MARGIN,
+        max_candidates,
+        small_tpl.shape[1],
+        small_tpl.shape[0],
+    )
+
+    for cx, cy, _score in coarse_points:
+        # 元の大きさの画面で、候補のまわり数ピクセルを細かく調べ直す
+        fx = int(round(cx / COARSE_FACTOR))
+        fy = int(round(cy / COARSE_FACTOR))
+        x0 = max(0, fx - REFINE_RADIUS)
+        y0 = max(0, fy - REFINE_RADIUS)
+        x1 = min(scr_w, fx + tpl_w + REFINE_RADIUS)
+        y1 = min(scr_h, fy + tpl_h + REFINE_RADIUS)
+        if x1 - x0 < tpl_w or y1 - y0 < tpl_h:
+            continue
+        region = screen_bgr[y0:y1, x0:x1]
+        fine = cv2.matchTemplate(region, template_bgr, cv2.TM_CCOEFF_NORMED)
+        _min_v, max_v, _min_l, max_l = cv2.minMaxLoc(fine)
+        if max_v >= threshold:
+            found.append(
+                DetectedTile(code, x0 + max_l[0], y0 + max_l[1], tpl_w, tpl_h, float(max_v))
+            )
+    return found
+
+
+def _find_all(
+    target_bgr: np.ndarray,
+    templates: dict[str, np.ndarray],
+    scale: float,
+    threshold: float,
+    max_per_template: int,
+) -> list[DetectedTile]:
+    """全種類の牌を探して、重なりを除いた一覧を返す（座標は target_bgr 基準）。"""
+    coarse = cv2.resize(
+        target_bgr,
+        None,
+        fx=COARSE_FACTOR,
+        fy=COARSE_FACTOR,
+        interpolation=cv2.INTER_AREA,
+    )
+    candidates: list[DetectedTile] = []
+    for code, template in templates.items():
+        if scale != 1.0:
+            h, w = template.shape[:2]
+            new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+            template = cv2.resize(template, new_size, interpolation=interp)
+        found = _find_one_template(
+            target_bgr,
+            coarse,
+            template,
+            code,
+            threshold,
+            max_candidates=max_per_template * 4,
+        )
+        candidates.extend(_apply_nms(found, limit=max_per_template))
+    return _apply_nms(candidates)
+
+
+def _group_rows(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
+    """同じ高さ・同じ大きさで並んだ牌ごとの列に分ける。"""
+    rows: list[list[DetectedTile]] = []
+    for tile in sorted(tiles, key=lambda t: t.y + t.height / 2):
+        center = tile.y + tile.height / 2
+        for row in rows:
+            ref = row[0]
+            row_center = sum(t.y + t.height / 2 for t in row) / len(row)
+            same_line = abs(center - row_center) <= ref.height * 0.35
+            same_size = 0.85 <= tile.height / max(1, ref.height) <= 1.18
+            if same_line and same_size:
+                row.append(tile)
+                break
+        else:
+            rows.append([tile])
+    for row in rows:
+        row.sort(key=lambda t: t.x)
+    return rows
+
+
+def _split_hand_and_side(row: list[DetectedTile]) -> tuple[list[DetectedTile], int]:
+    """列を、くっついて並んだかたまりに分け、手牌（＋離れたツモ牌1枚）を選ぶ。
+
+    手牌は列のいちばん左のかたまり。すぐ右に1枚だけ離れた牌は引いてきた牌（ツモ牌）。
+    それより右に離れて並ぶ牌（鳴いた牌など）は手牌に入れず、その枚数を返す。
+    """
+    gaps = [tile.x - (prev.x + prev.width) for prev, tile in zip(row, row[1:])]
+    usual_gap = float(np.median(gaps)) if gaps else 0.0
+    groups: list[list[DetectedTile]] = [[row[0]]]
+    for prev, tile, gap in zip(row, row[1:], gaps):
+        if gap > max(0.0, usual_gap) + prev.width * 0.15:
+            groups.append([tile])
+        else:
+            groups[-1].append(tile)
+
+    hand = list(groups[0])
+    used = 1
+    if len(groups) > 1 and len(groups[1]) == 1:
+        last = hand[-1]
+        gap = groups[1][0].x - (last.x + last.width)
+        if gap <= last.width * 1.2:
+            hand.extend(groups[1])
+            used = 2
+
+    side = sum(len(g) for g in groups[used:])
+    return hand, side
+
+
+def _pick_hand_row(tiles: list[DetectedTile]) -> tuple[list[DetectedTile], int, int]:
+    """見つけた牌から手牌の列を選ぶ。（手牌, 外した横の牌の数, 列以外の牌の数）
+
+    手牌はふつう、画面でいちばん大きく、いちばん下に並んでいる。
+    そこで、2枚以上並んだ列のうち大きい牌の列を選び、その中でいちばん下の列を手牌とする。
+    """
+    if not tiles:
+        return [], 0, 0
+    rows = _group_rows(tiles)
+    rows_2 = [r for r in rows if len(r) >= 2] or rows
+    biggest = max(r[0].height for r in rows_2)
+    big_rows = [r for r in rows_2 if r[0].height >= biggest * 0.9]
+    best_row = max(big_rows, key=lambda r: r[0].y)
+    hand, side = _split_hand_and_side(best_row)
+    others = len(tiles) - len(best_row)
+    return hand, side, others
+
+
+def _offset(tiles: list[DetectedTile], dx: int, dy: int) -> list[DetectedTile]:
+    return [
+        DetectedTile(t.code, t.x + dx, t.y + dy, t.width, t.height, t.score)
+        for t in tiles
+    ]
+
+
+def recognize_hand(
+    captured: CapturedScreen,
+    templates_dir: Path,
+    threshold: float = 0.85,
+    search_region: Optional[tuple[int, int, int, int]] = None,
+    max_per_template: int = 8,
+) -> HandReading:
+    """取り込んだ画面から手牌を読み取る。
+
+    まず登録したときと同じ大きさで探し、手牌の列が見つからないときは
+    画面の大きさが変わった可能性があるので、いくつかの倍率で探し直す。
+    """
+    templates = load_templates(templates_dir)
+    if not templates:
+        return HandReading(tiles=[])
+
+    image = captured.image_bgr
+    base_x, base_y = captured.offset_x, captured.offset_y
+    if search_region is not None:
+        rx, ry, rw, rh = search_region
+        rx, ry = max(0, rx), max(0, ry)
+        x_end = min(image.shape[1], rx + rw)
+        y_end = min(image.shape[0], ry + rh)
+        if x_end <= rx or y_end <= ry:
+            return HandReading(tiles=[])
+        image = image[ry:y_end, rx:x_end]
+        base_x += rx
+        base_y += ry
+
+    if image.shape[0] == 0 or image.shape[1] == 0:
+        return HandReading(tiles=[])
+
+    def read_at(scale: float) -> HandReading:
+        found = _find_all(image, templates, scale, threshold, max_per_template)
+        hand, side, others = _pick_hand_row(found)
+        return HandReading(
+            tiles=_offset(hand, base_x, base_y),
+            scale=scale,
+            side_tiles=side,
+            other_tiles=others,
+            all_found=_offset(found, base_x, base_y),
+        )
+
+    global _last_good_scale
+    order = [_last_good_scale] + [s for s in (1.0,) + FALLBACK_SCALES if s != _last_good_scale]
+
+    best = read_at(order[0])
+    # 見つかった牌が一番多い倍率を、画面の大きさとみなす
+    for scale in order[1:]:
+        if len(best.tiles) >= MIN_ROW_FOR_SCALE_1:
+            break
+        reading = read_at(scale)
+        if len(reading.all_found) > len(best.all_found):
+            best = reading
+
+    if best.tiles:
+        _last_good_scale = best.scale
+    return best
+
+
+def recognize_tiles(
+    captured: CapturedScreen,
+    templates_dir: Path,
+    threshold: float = 0.85,
+    search_region: Optional[tuple[int, int, int, int]] = None,
+) -> list[DetectedTile]:
+    """取り込んだ画面から手牌の牌を左から順に返す（recognize_hand の簡易版）。"""
+    return recognize_hand(captured, templates_dir, threshold, search_region).tiles

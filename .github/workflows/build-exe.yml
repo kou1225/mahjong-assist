@@ -1,0 +1,47 @@
+# Windows用のexeを作って、GitHubの「Releases」に置く
+name: build-exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: ライブラリを入れる
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller==6.*
+
+      - name: 動作チェック（計算と読み取り）
+        run: python tools/self_test.py
+
+      - name: exeを作る
+        shell: bash
+        run: |
+          VER=$(cat VERSION | tr -d '\r\n')
+          pyinstaller --noconfirm --onefile --windowed --name "MahjongAssist-v${VER}" main.py
+          echo "VER=${VER}" >> $GITHUB_ENV
+
+      - name: Releasesに置く
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/MahjongAssist-v${VER}.exe" --clobber
+          else
+            gh release create "$TAG" "dist/MahjongAssist-v${VER}.exe" --title "麻雀アシスト ${TAG}" --notes "Windows用のexeです。ダウンロードしてダブルクリックで起動します。"
+          fi
