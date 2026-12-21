@@ -7,6 +7,8 @@ Offline riichi mahjong practice assistant for Windows (prototype): it reads your
 
 > **試作版です。** Windows の実機や、市販・フリーの麻雀ゲームの本物の画面での動きは、まだ確かめていません。
 
+![動きの例：「画面を読み取って計算する」を押すと、手牌を読み取って、切る牌に赤い枠が出る](docs/demo.gif)
+
 ![テスト用の合成画面で動かしたときの例：画面の上に「今切るべき牌」が出て、手牌の二索に赤い枠が付いている](docs/screenshot.png)
 
 *テスト用の合成画面（このリポジトリの自己テストで使う、自作の牌の絵）で動かした例です。実際のゲームの画面ではありません。*
@@ -107,6 +109,7 @@ mahjong-assist/
 ├── requirements.txt           # 使うPythonライブラリの一覧
 ├── VERSION                    # 版の番号（exe の名前に使う）
 ├── docs/
+│   ├── demo.gif               # README の動きの例（テスト用の合成画面。ゲームの画像ではない）
 │   └── screenshot.png         # README の画面の例（テスト用の合成画面。ゲームの画像ではない）
 ├── .github/workflows/build-exe.yml  # GitHub で exe を作る設定（models・assets を同梱）
 ├── assets/
