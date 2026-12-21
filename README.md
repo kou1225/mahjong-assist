@@ -1,11 +1,9 @@
-# 麻雀アシスト（オフライン練習用・試作版）
+# 麻雀アシスト（オフライン練習用）
 
 麻雀の「何切る」を教えてくれる、初心者向けのオフライン練習ソフトです（Windows 用）。
 ゲーム画面を画像認識して手牌を読み取り、牌効率から計算したおすすめの打牌（**今切るべき牌**）を、ゲーム画面の上に**赤い枠**で表示します。ポン・チーの目安も出します。外部の API は使わず、無料で、すべて PC の中で動きます。
 
-Offline riichi mahjong practice assistant for Windows (prototype): it reads your hand tiles from the game screen with image recognition and shows the suggested discard with a red frame. For offline practice against CPU players only.
-
-> **試作版です。** Windows の実機や、市販・フリーの麻雀ゲームの本物の画面での動きは、まだ確かめていません。
+Offline riichi mahjong practice assistant for Windows: it reads your hand tiles from the game screen with image recognition and shows the suggested discard with a red frame. For offline practice against CPU players only.
 
 > **注意：オフライン・CPU対戦の練習専用です。** 雀魂などのオンライン対人戦では使わないでください。
 > 画面を見るだけで動き、ゲームの通信をのぞいたり、ゲームのメモリを読んだりはしません。外部の API も使わず、すべて PC の中で動きます。
