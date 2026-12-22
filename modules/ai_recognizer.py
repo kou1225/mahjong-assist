@@ -311,9 +311,13 @@ def _is_plausible_meld_split(
         return True
     # 鳴いた牌は1組3〜4枚。左の手牌の枚数から鳴いた組の数を出し、右の枚数がそれに合うときだけ外す
     # （例：相手の番で手牌10枚＋鳴いた牌3枚、自分の番で手牌11枚＋鳴いた牌3枚）
+    # 横向きの牌を読み落とすことがあるので、1組につき2枚残っていれば鳴いた牌とみなす
+    # （1枚だけ離れているときは、手牌の途中の読み落としとの見分けがつかないので外さない）
     for full in (13, 14):
         melds, rest = divmod(full - left_len, 3)
-        if rest == 0 and melds >= 1 and 3 * melds <= right_len <= 4 * melds:
+        if rest != 0 or melds < 1 or right_len > 4 * melds:
+            continue
+        if right_len >= 2 * melds:
             return True
     return False
 

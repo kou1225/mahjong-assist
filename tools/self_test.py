@@ -189,7 +189,34 @@ def check_v6():
     check("AI: 相手の番の手牌10枚＋鳴いた牌3枚は、すき間が牌2枚分より狭くても分ける",
           split(10, 3, w * 1.5, w) and split(7, 6, w * 1.5, w))
     check("AI: 読み落としで空いた「4枚＋5枚」は鳴いた牌とみなさない",
-          not split(4, 5, w * 2.0, w) and not split(10, 2, w * 2.0, w))
+          not split(4, 5, w * 2.0, w) and not split(9, 4, w * 2.0, w))
+
+    # 鳴いた組の横向きの1枚を読み落としても、手牌の枚数がずれない
+    from modules.tile_recognizer import _split_hand_and_side
+
+    def make_row(spec):
+        tiles, x = [], 100
+        for n, gap in spec:
+            x += int(gap * synth.TW)
+            for _ in range(n):
+                tiles.append(DetectedTile("1m", x, 900, synth.TW - 2, synth.TH, 0.9))
+                x += synth.TW
+        return tiles
+
+    meld_cases = [
+        ([(10, 0), (1, 1.6), (1, 1.0)], 10),  # 相手の番: 手牌10枚＋鳴いた組（横の1枚を読み落とし）
+        ([(7, 0), (1, 1.6), (1, 1.0), (2, 0.5)], 7),  # 相手の番: 手牌7枚＋鳴いた2組（各1枚読み落とし）
+        ([(11, 0), (2, 1.6)], 11),  # 自分の番: 手牌11枚＋鳴いた組の残り2枚
+        ([(10, 0), (1, 0.5), (2, 1.5)], 11),  # 自分の番: 手牌10枚＋ツモ＋鳴いた組の残り2枚
+        ([(13, 0), (1, 0.5)], 14),  # 自分の番: 鳴きなし、ツモ牌はふつうに入れる
+    ]
+    ok_tpl = all(len(_split_hand_and_side(make_row(sp))[0]) == n for sp, n in meld_cases)
+    ok_ai = all(len(ai._pick_hand_row_ai(make_row(sp), prefer_bottom=True)[0]) == n for sp, n in meld_cases)
+    check("鳴いた組の横の牌を読み落としても、手牌の枚数がずれない（登録画像・AIの両方）", ok_tpl and ok_ai)
+    ok_close = len(_split_hand_and_side(make_row([(10, 0), (1, 1.0), (1, 1.0)]))[0]) == 10
+    check("登録画像: 手牌のすぐ右の鳴いた牌の残り1枚を、ツモ牌とまちがえない", ok_close)
+    ok_gap = len(_split_hand_and_side(make_row([(4, 0), (5, 2.0)]))[0]) == 9
+    check("登録画像: 手牌の途中の読み落としで、手牌を2つに切らない", ok_gap)
     k = analyze_ankan("1m 1m 1m 1m 2p 3p 4p 5s 6s 7s 9s 9s 3z 4z".split())
     check("カン: 4枚そろって形が崩れないならカンをすすめる",
           len(k) == 1 and k[0].tile_index_34 == 0 and k[0].is_recommended, k)

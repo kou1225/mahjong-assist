@@ -384,6 +384,40 @@ def _group_rows(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
     return rows
 
 
+def _counts_fit_melds(left_len: int, right_len: int) -> bool:
+    """左の手牌の枚数と右の牌の枚数が、鳴いた組（1組3〜4枚）の数に合うか。
+
+    横向きの牌を読み落とすことがあるので、1組につき2枚残っていれば合うとみなす。
+    右に引いてきた牌（ツモ牌）が1枚まじっていても合うように、1枚多い場合も見る。
+    """
+    for extra in (0, 1):
+        r = right_len - extra
+        if r < 1:
+            continue
+        for full in (13, 14 - extra):
+            melds, rest = divmod(full - left_len, 3)
+            if rest != 0 or melds < 1 or r > 4 * melds:
+                continue
+            if r >= 2 * melds:
+                return True
+    return False
+
+
+def _single_is_tsumo(left_len: int, rest_len: int) -> bool:
+    """手牌のすぐ右に1枚だけ離れた牌が、引いてきた牌（ツモ牌）かどうかを枚数から決める。
+
+    鳴いた組の横向きの1枚を読み落とすと、残りの1枚がツモ牌に見えることがある。
+    - 手牌が 11・8・5・2 枚なら、もう自分の番の枚数なので、離れた牌は鳴いた牌。
+    - 手牌が 10・7・4・1 枚なら、さらに右の牌が鳴いた組の数に合うとき（1組につき2〜4枚）だけツモ牌。
+    """
+    if left_len in (11, 8, 5, 2):
+        return False
+    if left_len in (10, 7, 4, 1):
+        melds = (13 - left_len) // 3
+        return 2 * melds <= rest_len <= 4 * melds
+    return True
+
+
 def _split_hand_and_side(row: list[DetectedTile]) -> tuple[list[DetectedTile], int]:
     """列を、くっついて並んだかたまりに分け、手牌（＋離れたツモ牌1枚）を選ぶ。
 
@@ -399,12 +433,24 @@ def _split_hand_and_side(row: list[DetectedTile]) -> tuple[list[DetectedTile], i
         else:
             groups[-1].append(tile)
 
+    # 手牌の途中の牌を読み落としてできたすき間で、手牌を2つに切らないようにする。
+    # 右の牌が鳴いた組の数に合わないうちは、右のかたまりも手牌につなげる。
+    first = 1
+    while first < len(groups):
+        left_len = sum(len(g) for g in groups[:first])
+        right_len = sum(len(g) for g in groups[first:])
+        if left_len >= 13 or _counts_fit_melds(left_len, right_len):
+            break
+        first += 1
+    groups = [[t for g in groups[:first] for t in g]] + groups[first:]
+
     hand = list(groups[0])
     used = 1
     if len(groups) > 1 and len(groups[1]) == 1:
         last = hand[-1]
         gap = groups[1][0].x - (last.x + last.width)
-        if gap <= last.width * 1.2:
+        rest = sum(len(g) for g in groups[2:])
+        if gap <= last.width * 1.2 and _single_is_tsumo(len(hand), rest):
             hand.extend(groups[1])
             used = 2
 
