@@ -4,3 +4,4 @@ mss==10.2.0
 Pillow==13.0.0
 numpy==2.5.5
 onnxruntime==1.32.0
+openvr==2.18.401

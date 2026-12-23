@@ -289,6 +289,7 @@ class TileRegisterWindow(tk.Toplevel):
         game_name: Optional[str] = None,
         model_path: Optional[Path] = None,
         scan_region: Optional[tuple[int, int, int, int]] = None,
+        capture_fn: Optional[Callable[[], CapturedScreen]] = None,
     ) -> None:
         super().__init__(parent)
         self.parent = parent
@@ -297,6 +298,7 @@ class TileRegisterWindow(tk.Toplevel):
         self.on_before_capture = on_before_capture
         self.model_path = model_path
         self.scan_region = scan_region
+        self.capture_fn = capture_fn
 
         title = f"牌の画像を登録する（{game_name}）" if game_name else "牌の画像を登録する"
         self.title(title)
@@ -489,7 +491,7 @@ class TileRegisterWindow(tk.Toplevel):
         error_text: Optional[str] = None
         captured_bgr: Optional[np.ndarray] = None
         try:
-            captured = capture_primary_screen()
+            captured = self.capture_fn() if self.capture_fn is not None else capture_primary_screen()
             captured_bgr = captured.image_bgr
         except Exception as exc:
             error_text = f"画面の取り込みに失敗しました：{exc}"

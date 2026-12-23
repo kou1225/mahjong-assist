@@ -27,14 +27,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller==6.*
 
-      - name: 動作チェック（計算と読み取り）
-        run: python tools/self_test.py
+      - name: 動作チェック（計算と読み取り・VR描画）
+        run: |
+          python tools/self_test.py
+          python tools/vr_self_test.py
 
-      - name: exeを作る
+      - name: exeを作る（PC版＋VR版）
         shell: bash
         run: |
           VER=$(cat VERSION | tr -d '\r\n')
           pyinstaller --noconfirm --onefile --windowed --icon "assets/app_icon.ico" --add-data "assets;assets" --add-data "models;models" --add-data "LICENSE;." --add-data "THIRD_PARTY_LICENSES.md;." --name "MahjongAssist-v${VER}" main.py
+          pyinstaller --noconfirm --onefile --windowed --icon "assets/app_icon.ico" --collect-all openvr --add-data "assets;assets" --add-data "models;models" --add-data "LICENSE;." --add-data "THIRD_PARTY_LICENSES.md;." --name "MahjongAssist-VR-v${VER}" main_vr.py
           echo "VER=${VER}" >> $GITHUB_ENV
 
       - name: Releasesに置く
@@ -43,11 +46,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v${VER}"
-          NOTES="Windows用のexeです。ダウンロードしてダブルクリックで起動します。"
+          NOTES="Windows用のexeです（PC版とVR版の2本）。ダウンロードしてダブルクリックで起動します。"
+          NOTES="${NOTES}"$'\n'"・MahjongAssist-v${VER}.exe：PC版（今までどおり）"
+          NOTES="${NOTES}"$'\n'"・MahjongAssist-VR-v${VER}.exe：PCVR（SteamVRオーバーレイ）版"
           NOTES="${NOTES}"$'\n'"※オフライン・CPU対戦の練習専用です。オンライン対人戦では使わないでください。"
           NOTES="${NOTES}"$'\n'"※ライセンス：GNU AGPL-3.0（ソースコードはこのGitHubリポジトリにあります。詳細は同梱のLICENSEおよびTHIRD_PARTY_LICENSES.mdを参照してください）。"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/MahjongAssist-v${VER}.exe" "LICENSE" "THIRD_PARTY_LICENSES.md" --clobber
+            gh release upload "$TAG" "dist/MahjongAssist-v${VER}.exe" "dist/MahjongAssist-VR-v${VER}.exe" "LICENSE" "THIRD_PARTY_LICENSES.md" --clobber
           else
-            gh release create "$TAG" "dist/MahjongAssist-v${VER}.exe" "LICENSE" "THIRD_PARTY_LICENSES.md" --title "麻雀アシスト ${TAG}" --notes "$NOTES"
+            gh release create "$TAG" "dist/MahjongAssist-v${VER}.exe" "dist/MahjongAssist-VR-v${VER}.exe" "LICENSE" "THIRD_PARTY_LICENSES.md" --title "麻雀アシスト ${TAG}" --notes "$NOTES"
           fi

@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from modules.screen_capture import capture_primary_screen
+from modules.screen_capture import CapturedScreen, capture_primary_screen
 
 MAX_CANVAS_W = 860
 MAX_CANVAS_H = 484
@@ -57,12 +57,14 @@ class RegionSelectorWindow(tk.Toplevel):
         on_region_changed: Optional[Callable[[Optional[tuple[int, int, int, int]]], None]] = None,
         on_before_capture: Optional[Callable[[], None]] = None,
         game_name: Optional[str] = None,
+        capture_fn: Optional[Callable[[], CapturedScreen]] = None,
     ) -> None:
         super().__init__(parent)
         self.parent = parent
         self._current_region = current_region
         self.on_region_changed = on_region_changed
         self.on_before_capture = on_before_capture
+        self.capture_fn = capture_fn
 
         title = f"読み取り範囲を設定する（{game_name}）" if game_name else "読み取り範囲を設定する"
         self.title(title)
@@ -197,7 +199,7 @@ class RegionSelectorWindow(tk.Toplevel):
         error_text: Optional[str] = None
         captured_bgr: Optional[np.ndarray] = None
         try:
-            captured = capture_primary_screen()
+            captured = self.capture_fn() if self.capture_fn is not None else capture_primary_screen()
             captured_bgr = captured.image_bgr
         except Exception as exc:
             error_text = f"画面の取り込みに失敗しました：{exc}"

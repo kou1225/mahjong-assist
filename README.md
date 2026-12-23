@@ -39,6 +39,18 @@ Offline riichi mahjong practice assistant for Windows: it reads your hand tiles 
 
 登録した牌の画像や設定は、exe と同じフォルダの `data` フォルダに保存されます。
 
+## VR版の使い方（PCVR・SteamVR）
+
+CPU 対戦の VR 麻雀ゲームで練習するための別起動版です（`MahjongAssist-VR-vN.exe`）。牌の読み取り・切る牌の計算・牌の登録は PC 版と同じです。
+
+1. Quest 2 などの VR ゴーグルを PC の SteamVR につなぎ、VR 麻雀ゲームを起動します。
+2. SteamVR のミラー画面（`VR View`）を PC の画面に出しておきます。
+3. `MahjongAssist-VR-vN.exe` を起動し、「読み取る窓」で `VR View` などを選びます（「窓一覧を更新」で選び直せます）。
+4. 「VRの中に板を出す（SteamVRオーバーレイ）」にチェックを入れて、「窓を読み取って計算する」を押します。VR の中の視線の少し下に、今切るべき牌の文字と、手牌の画像に赤い枠を付けた板が出ます。
+5. 毎回押すのが面倒なら「自動で読み込む」にチェックを入れます。
+
+PC 版と同じ `data` フォルダを使うので、PC 版で登録した牌の画像や範囲もそのまま使えます（同じフォルダに置いた場合）。
+
 ## Python から起動する場合（開発用）
 
 1. Python 3.10 以上を入れます（動作確認：Python 3.12）。
@@ -54,6 +66,7 @@ Offline riichi mahjong practice assistant for Windows: it reads your hand tiles 
 5. 自己テスト（本物のゲーム画像を使わない合成画面のテスト）は次で動きます。
    ```powershell
    python tools/self_test.py
+   python tools/vr_self_test.py
    ```
 
 <details>
@@ -86,6 +99,8 @@ Offline riichi mahjong practice assistant for Windows: it reads your hand tiles 
 | `mss` | 画面取り込み（10.2.0） | https://github.com/BoboTiG/python-mss | MIT | メインモニターを自動判定します。 |
 | `Pillow` | 画像表示（13.0.0） | https://python-pillow.org | MIT-CMU | 登録画面・範囲設定画面の縮小表示に使用。 |
 | `numpy` | 配列処理（2.5.5） | https://numpy.org | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | 画像・推論結果の数値処理に使用。 |
+| `openvr`（`pyopenvr`） | SteamVRオーバーレイ表示（2.18.401・VR版のみ） | https://github.com/cmbruns/pyopenvr | BSD-3-Clause | 外部通信なし。このPCの SteamVR とだけ接続。 |
+| OpenVR SDK（`openvr` 同梱） | SteamVR公式DLL | https://github.com/ValveSoftware/openvr | BSD-3-Clause | `pyopenvr` に同梱されている公式ランタイム連携ライブラリ。 |
 | `tkinter` / `ctypes` | GUI・透明赤枠（Python 3.12同梱） | https://docs.python.org/ja/3/library/tkinter.html | PSF License | 追加インストール不要。 |
 
 （※テスト画面には CC0 1.0 Public Domain の [FluffyStuff/riichi-mahjong-tiles](https://github.com/FluffyStuff/riichi-mahjong-tiles) を一時使用し、本フォルダには含めていません。）
@@ -109,16 +124,18 @@ mahjong-assist/
 ├── models/
 │   └── mahjong-yolon-best.onnx # AI読み取り用 ONNX モデル（AGPL-3.0・CPU動作）
 ├── tools/
-│   ├── self_test.py           # 合成画面での自己テスト
+│   ├── self_test.py           # 合成画面での自己テスト（PC版・共有部分）
+│   ├── vr_self_test.py        # VR版（窓撮影・案内板描画・手牌修正）の自己テスト
 │   └── synth_screen.py        # 合成テスト画面の生成
-├── main.py                    # メイン画面・赤文字表示・スクロール・自動読込・手動修正
+├── main.py                    # PC版メイン画面・赤文字表示・スクロール・自動読込・手動修正
+├── main_vr.py                 # VR版メイン画面（SteamVRオーバーレイ版）
 ├── tiles.py                   # 34種＋赤ドラ3種（計37種）の定義と変換ヘルパー
 ├── data/
 │   └── templates/
 │       └── .gitkeep           # フォルダをGitに残すための空ファイル（牌画像は除外）
 └── modules/
     ├── __init__.py            # パッケージ初期化用
-    ├── screen_capture.py      # ① 画面の取り込み（mss、メインモニター自動判定）
+    ├── screen_capture.py      # ① 画面・ウィンドウの取り込み（mss＋Windows PrintWindow）
     ├── tile_register_ui.py    # ② 牌の登録画面（登録済み写真プレビュー・AI一括登録・保存・削除）
     ├── auto_register.py       # ②-B 牌画像の自動登録ロジック（AI一括登録・プレイ中自動保存）
     ├── region_selector_ui.py  # 読み取り範囲の設定画面（保存・復元・解除）
@@ -127,12 +144,22 @@ mahjong-assist/
     ├── discard_calculator.py  # ④-A 切る牌の計算（mahjong ライブラリ）
     ├── call_advisor.py        # ④-B 鳴き（ポン・チー）の目安計算・ボタン検知
     ├── game_profiles.py       # ゲームごとの保存先管理（プロファイル切り替え）
-    └── overlay_window.py      # ⑤ 赤い枠・鳴き案内の重ね表示（透明／半透明・クリック透過）
+    ├── overlay_window.py      # ⑤-A PC版：赤い枠・鳴き案内の重ね表示（透明／半透明・クリック透過）
+    ├── vr_board_renderer.py   # ⑤-B VR版：案内板（文字＋手牌画像＋赤い枠）の描画
+    └── vr_overlay.py          # ⑤-C VR版：SteamVR オーバーレイ表示（pyopenvr）
 ```
 
 ## 更新のお知らせ
 
-### v12（本版）
+### v13（本版・VR版を追加）
+- **VR版（`main_vr.py`・`MahjongAssist-VR-v13.exe`）を足した**（Gemini 作）。Quest 2 などを PC につないだ SteamVR で使える、オフライン・CPU対戦専用の別起動版です。
+  - SteamVR のミラー画面（`VR View`）など、選んだ窓を読み取ります（`PrintWindow`、真っ黒なときは `mss` で撮り直す）。
+  - `pyopenvr`（BSD-3-Clause）を使い、VR の中に「今切るべき牌」の文字・手牌の画像・切る牌の赤い枠を板にして出します。
+  - 牌の読み取り・切る牌の計算・牌の登録・読み取り範囲・手で直す機能は PC 版と共有しているので、v11・v12 の直しも VR 版に入っています。
+- PC 版の画面と機能は v12 と同じです（版の番号だけ v13 にした）。
+- GitHub Actions で `MahjongAssist-v13.exe`（PC版）と `MahjongAssist-VR-v13.exe`（VR版）の2本を作るようにした。VR 版の自己テスト（`tools/vr_self_test.py`）も足した。
+
+### v12
 - 読み取りを速くした（スマホ版と同じ考え方）。ハイブリッドで読むとき、前回と同じ場所に同じ見た目の牌があれば、登録画像と照合し直さずに前回の結果を使う。登録画像を足したり消したりしたときや、画面の大きさが変わったときは、照合し直す。
 - AIで読むとき、牌がAIにとって読みやすい大きさ（640ピクセルに縮めたときに幅20〜48ピクセル）になるように、縮め方を自動で合わせるようにした。牌が大きすぎるときは縮めて、小さすぎるときは画面を分けて読む。範囲がちょうどよいときは1回で済むので、AIを動かす回数が減る。
 - 読み取りから表示までにかかった時間と、その内訳（隠して撮る・AI・登録画像・ボタン・計算・表示）を「計算結果の詳細」の最後に出すようにした。遅いと感じたときに、どこで時間がかかっているかが分かる。

@@ -87,7 +87,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v12"
+APP_VERSION = "v13"
 ICON_FILENAME = "app_icon.ico"
 
 
