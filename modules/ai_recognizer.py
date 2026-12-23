@@ -6,10 +6,12 @@ nikmomo/Mahjong-YOLO（Ultralytics YOLOv11n ベース・AGPL-3.0）の ONNX モ�
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Optional
 
 import cv2
@@ -57,6 +59,29 @@ _last_hand_band_lock = threading.Lock()
 _last_hand_band: Optional[tuple[int, int, tuple[int, int, int, int]]] = None
 
 
+@dataclass
+class _TileMemo:
+    """前回の読み取りで、1枚ごとに出した登録画像の照合結果（スマホ版 v15 と同じ考え方）。"""
+
+    x: int
+    y: int
+    width: int
+    height: int
+    signature: np.ndarray
+    accepted: bool
+    code: str
+    score: float
+
+
+_tile_memo_lock = threading.Lock()
+_tile_memo: list[_TileMemo] = []
+_tile_memo_key: object = None
+_cache_generation = 0
+
+# 読み取りにかかった時間の内訳（秒）。画面に出す用
+last_timing: dict[str, float] = {}
+
+
 def clear_ai_band_hint() -> None:
     """前回見つけた手牌の位置ヒントをクリアする（ゲーム切り替え・範囲変更時）。"""
     global _last_hand_band
@@ -66,9 +91,42 @@ def clear_ai_band_hint() -> None:
 
 def clear_ai_caches() -> None:
     """手牌の位置ヒントとハイブリッド用テンプレートキャッシュを初期化する（モデルは保持）。"""
+    global _tile_memo, _tile_memo_key, _cache_generation
     clear_ai_band_hint()
     with _hybrid_tpl_cache_lock:
         _hybrid_tpl_cache.clear()
+    with _tile_memo_lock:
+        _tile_memo = []
+        _tile_memo_key = None
+        _cache_generation += 1
+
+
+def _tile_signature(image: np.ndarray, x: int, y: int, w: int, h: int) -> Optional[np.ndarray]:
+    """牌の見た目の「指紋」（16×16 に縮めた色）。同じ見た目なら、ほぼ同じ値になる。"""
+    img_h, img_w = image.shape[:2]
+    x = max(0, min(img_w - 1, int(x)))
+    y = max(0, min(img_h - 1, int(y)))
+    w = min(int(w), img_w - x)
+    h = min(int(h), img_h - y)
+    if w < 4 or h < 4:
+        return None
+    small = cv2.resize(image[y:y + h, x:x + w], (16, 16), interpolation=cv2.INTER_AREA)
+    return small.astype(np.float32).reshape(-1)
+
+
+def _find_tile_memo(memo: list[_TileMemo], x: int, y: int, w: int, h: int, sig: np.ndarray) -> Optional[_TileMemo]:
+    """同じ場所・同じ大きさで、見た目もほとんど同じ牌が前回あれば、その結果を返す。"""
+    cx, cy = x + w / 2.0, y + h / 2.0
+    for m in memo:
+        if abs((m.x + m.width / 2.0) - cx) > w * 0.25 or abs((m.y + m.height / 2.0) - cy) > h * 0.25:
+            continue
+        if abs(m.width - w) > w * 0.15 or abs(m.height - h) > h * 0.15:
+            continue
+        if m.signature.shape != sig.shape:
+            continue
+        if float(np.mean(np.abs(m.signature - sig))) < 6.0:
+            return m
+    return None
 
 # メタデータからクラス名が読めないときの保険（models/nano/mahjong-yolon-best.onnx と同じ順）
 FALLBACK_CLASS_NAMES: list[str] = [
@@ -133,10 +191,17 @@ def _load_session(model_path: Path) -> tuple[ort.InferenceSession, list[str], in
     return entry
 
 
-def _letterbox(image_rgb: np.ndarray, size: int) -> tuple[np.ndarray, float, int, int]:
-    """縦横比を保ったまま指定サイズに収め、余白をグレーで埋める。"""
+def _letterbox(
+    image_rgb: np.ndarray, size: int, scale_override: Optional[float] = None
+) -> tuple[np.ndarray, float, int, int]:
+    """縦横比を保ったまま指定サイズに収め、余白をグレーで埋める。
+
+    scale_override を渡すと、その倍率まで小さく縮める（枠からはみ出さないよう縮める向きだけ）。
+    """
     h, w = image_rgb.shape[:2]
     scale = min(size / w, size / h)
+    if scale_override is not None:
+        scale = min(scale, float(scale_override))
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
     resized = cv2.resize(image_rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
@@ -166,6 +231,7 @@ def _detect_on_crop(
     imgsz: int,
     crop_bgr: np.ndarray,
     conf_threshold: float,
+    scale_override: Optional[float] = None,
 ) -> list[DetectedTile]:
     """切り出した画像に対してYOLOv11 ONNX推論を実行し、重なりを除いて返す。"""
     h, w = crop_bgr.shape[:2]
@@ -173,7 +239,7 @@ def _detect_on_crop(
         return []
 
     rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    inp, scale, pad_x, pad_y = _letterbox(rgb, imgsz)
+    inp, scale, pad_x, pad_y = _letterbox(rgb, imgsz, scale_override)
     blob = np.transpose(inp.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
 
     input_name = session.get_inputs()[0].name
@@ -230,33 +296,32 @@ TILE_WINDOW = 640
 TILE_STRIDE = 480
 
 
-def _detect_tiled(
+def _detect_windows(
     session: ort.InferenceSession,
     class_names: list[str],
     imgsz: int,
     crop_bgr: np.ndarray,
     conf_threshold: float,
+    window: int = TILE_WINDOW,
+    stride: Optional[int] = None,
 ) -> list[DetectedTile]:
-    """画像を重なりのある窓に分けて読み、牌を小さくしすぎずに検出する。
-
-    画面全体をそのまま 640px に縮めると、牌が小さくなって読めないことがあるため。
-    """
+    """画像を重なりのある窓に分けて読む（窓の切れ目にかかった牌は使わない）。"""
     h, w = crop_bgr.shape[:2]
-    if max(h, w) <= int(TILE_WINDOW * 1.5):
-        return _detect_on_crop(session, class_names, imgsz, crop_bgr, conf_threshold)
+    if stride is None:
+        stride = max(1, int(window * 0.75))
 
     def starts(length: int) -> list[int]:
-        if length <= TILE_WINDOW:
+        if length <= window:
             return [0]
-        points = list(range(0, length - TILE_WINDOW, TILE_STRIDE))
-        points.append(length - TILE_WINDOW)
+        points = list(range(0, length - window, stride))
+        points.append(length - window)
         return sorted(set(points))
 
     found: list[DetectedTile] = []
     edge = 3
     for y0 in starts(h):
         for x0 in starts(w):
-            win = crop_bgr[y0:y0 + TILE_WINDOW, x0:x0 + TILE_WINDOW]
+            win = crop_bgr[y0:y0 + window, x0:x0 + window]
             win_h, win_w = win.shape[:2]
             for t in _detect_on_crop(session, class_names, imgsz, win, conf_threshold):
                 # 窓の内側の切れ目にかかった（牌が途中で切れた）枠は使わない
@@ -268,6 +333,70 @@ def _detect_tiled(
                     continue
                 found.append(DetectedTile(t.code, t.x + x0, t.y + y0, t.width, t.height, t.score))
     return _apply_nms(found, overlap_threshold=0.35)
+
+
+def _detect_tiled(
+    session: ort.InferenceSession,
+    class_names: list[str],
+    imgsz: int,
+    crop_bgr: np.ndarray,
+    conf_threshold: float,
+) -> list[DetectedTile]:
+    """画像を重なりのある 640px の窓に分けて読み、牌を小さくしすぎずに検出する。"""
+    h, w = crop_bgr.shape[:2]
+    if max(h, w) <= int(TILE_WINDOW * 1.5):
+        return _detect_on_crop(session, class_names, imgsz, crop_bgr, conf_threshold)
+    return _detect_windows(session, class_names, imgsz, crop_bgr, conf_threshold, TILE_WINDOW, TILE_STRIDE)
+
+
+# AIにとって読みやすい牌の幅（640px に縮めたあとの大きさ）。スマホ版 v13 と同じ値
+GOOD_TILE_PX_MIN = 20.0
+GOOD_TILE_PX_MAX = 48.0
+GOOD_TILE_PX = 32.0
+
+
+def _confident_count(tiles: list[DetectedTile]) -> int:
+    """自信のある検出（0.5以上）の数。読み方をくらべるときに使う。"""
+    return sum(1 for t in tiles if t.score >= 0.5)
+
+
+def _detect_adaptive(
+    session: ort.InferenceSession,
+    class_names: list[str],
+    imgsz: int,
+    crop_bgr: np.ndarray,
+    conf_threshold: float,
+) -> list[DetectedTile]:
+    """牌がAIにちょうどよい大きさになるように、縮め方を合わせて読む（スマホ版 v13 と同じ考え方）。
+
+    1) まず全体を1回だけ読む（ふつうはこれで足りるので速い）
+    2) 牌が大きすぎたら（範囲を狭く決めたときなど）、縮めて読み直す
+    3) 牌が小さすぎたら、窓に分けて読み直す
+    """
+    h, w = crop_bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return []
+    fit_scale = min(imgsz / w, imgsz / h)
+    first = _detect_on_crop(session, class_names, imgsz, crop_bgr, conf_threshold)
+    if not first:
+        # 何も見つからないときだけ、640px の窓で読み直す（大きな画面で牌が小さすぎる場合）
+        if max(w, h) > int(TILE_WINDOW * 1.5):
+            return _detect_windows(session, class_names, imgsz, crop_bgr, conf_threshold, TILE_WINDOW)
+        # 小さな範囲で牌が大きすぎる場合に備えて、縮めて読み直す
+        return _detect_on_crop(session, class_names, imgsz, crop_bgr, conf_threshold, fit_scale * 0.35)
+    tile_px = float(np.median([t.width for t in first]))
+    if tile_px <= 0:
+        return first
+    in_model = tile_px * fit_scale
+    if in_model > GOOD_TILE_PX_MAX:
+        again = _detect_on_crop(session, class_names, imgsz, crop_bgr, conf_threshold, GOOD_TILE_PX / tile_px)
+        return again if _confident_count(again) >= _confident_count(first) else first
+    if in_model < GOOD_TILE_PX_MIN:
+        window = int(round(imgsz * tile_px / GOOD_TILE_PX))
+        window = max(160, min(window, max(w, h)))
+        again = _detect_windows(session, class_names, imgsz, crop_bgr, conf_threshold, window)
+        return again if _confident_count(again) >= _confident_count(first) else first
+    return first
 
 
 def _group_rows_ai(tiles: list[DetectedTile]) -> list[list[DetectedTile]]:
@@ -419,7 +548,7 @@ def _recognize_on_region(
     if x_end <= rx or y_end <= ry:
         return HandReading(tiles=[])
     crop = image[ry:y_end, rx:x_end]
-    found = _detect_tiled(session, class_names, imgsz, crop, conf_threshold)
+    found = _detect_adaptive(session, class_names, imgsz, crop, conf_threshold)
     hand, side, others = _pick_hand_row_ai(found, prefer_bottom=prefer_bottom)
     best = HandReading(
         tiles=_offset(hand, base_x + rx, base_y + ry),
@@ -434,7 +563,7 @@ def _recognize_on_region(
         or (len(best.tiles) < 14 and _has_internal_gap(best.tiles))
     )
     if needs_retry and conf_threshold > REGION_FALLBACK_CONF:
-        loose_found = _detect_tiled(session, class_names, imgsz, crop, REGION_FALLBACK_CONF)
+        loose_found = _detect_adaptive(session, class_names, imgsz, crop, REGION_FALLBACK_CONF)
         loose_hand, loose_side, loose_others = _pick_hand_row_ai(loose_found, prefer_bottom=prefer_bottom)
         if (
             len(best.tiles) < len(loose_hand) <= 14
@@ -521,7 +650,7 @@ def recognize_hand_ai(
                     return hint_res
 
     # 範囲未指定時：まず画面全体を読み、AI向けの列選択で捨て牌・2重検出・鳴き牌を外す
-    found_full = _detect_on_crop(session, class_names, imgsz, image, conf_threshold)
+    found_full = _detect_adaptive(session, class_names, imgsz, image, conf_threshold)
     hand_full, side_full, others_full = _pick_hand_row_ai(found_full, prefer_bottom=True)
     best = HandReading(
         tiles=_offset(hand_full, base_x, base_y),
@@ -536,7 +665,7 @@ def recognize_hand_ai(
     if len(best.tiles) < 8 and img_h >= 200:
         split_y = int(img_h * 0.5)
         crop_bottom = image[split_y:, :]
-        found_bot = _detect_tiled(session, class_names, imgsz, crop_bottom, conf_threshold)
+        found_bot = _detect_adaptive(session, class_names, imgsz, crop_bottom, conf_threshold)
         hand_bot, side_bot, others_bot = _pick_hand_row_ai(found_bot, prefer_bottom=True)
         if len(hand_bot) > len(best.tiles):
             best = HandReading(
@@ -581,23 +710,34 @@ def recognize_hand_ai(
                 ):
                     best = zoomed
             if len(best.tiles) >= 10 and best.side_tiles == 0 and not _has_internal_gap(best.tiles):
-                b_lx = [t.x - base_x for t in best.tiles]
-                b_rx = [t.x - base_x + t.width for t in best.tiles]
-                b_ly = [t.y - base_y for t in best.tiles]
-                b_ry = [t.y - base_y + t.height for t in best.tiles]
-                b_mw = float(np.median([t.width for t in best.tiles]))
-                b_mh = float(np.median([t.height for t in best.tiles]))
-                if b_mw > 0 and b_mh > 0:
-                    cx = (min(b_lx) + max(b_rx)) / 2.0
-                    half_w = max((max(b_rx) - min(b_lx)) / 2.0 + b_mw * 3.0, b_mw * 8.5)
-                    bx1 = max(0, int(round(cx - half_w)))
-                    bx2 = min(img_w, int(round(cx + half_w)))
-                    by1 = max(0, int(min(b_ly) - b_mh * 1.5))
-                    by2 = min(img_h, int(max(b_ry) + b_mh * 1.5))
-                    with _last_hand_band_lock:
-                        _last_hand_band = (img_w, img_h, (bx1, by1, bx2 - bx1, by2 - by1))
+                _remember_hand_band(best.tiles, base_x, base_y, img_w, img_h)
 
     return best
+
+
+def _remember_hand_band(
+    tiles: list[DetectedTile], base_x: int, base_y: int, img_w: int, img_h: int
+) -> None:
+    """次の読み取りで先に読む「手牌の帯」を覚える（手牌の両側に牌3枚分の余白をとる）。"""
+    global _last_hand_band
+    if not tiles:
+        return
+    b_lx = [t.x - base_x for t in tiles]
+    b_rx = [t.x - base_x + t.width for t in tiles]
+    b_ly = [t.y - base_y for t in tiles]
+    b_ry = [t.y - base_y + t.height for t in tiles]
+    b_mw = float(np.median([t.width for t in tiles]))
+    b_mh = float(np.median([t.height for t in tiles]))
+    if b_mw <= 0 or b_mh <= 0:
+        return
+    cx = (min(b_lx) + max(b_rx)) / 2.0
+    half_w = max((max(b_rx) - min(b_lx)) / 2.0 + b_mw * 3.0, b_mw * 8.5)
+    bx1 = max(0, int(round(cx - half_w)))
+    bx2 = min(img_w, int(round(cx + half_w)))
+    by1 = max(0, int(min(b_ly) - b_mh * 1.5))
+    by2 = min(img_h, int(max(b_ry) + b_mh * 1.5))
+    with _last_hand_band_lock:
+        _last_hand_band = (img_w, img_h, (bx1, by1, bx2 - bx1, by2 - by1))
 
 
 def _resolve_red_five_tie(
@@ -645,6 +785,20 @@ def _resolve_red_five_tie(
     return best_code, best_score, best_loc
 
 
+def _template_files_signature(resolved_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """登録画像のファイル名・更新時刻・大きさの一覧（登録画像が変わったかの目印）。"""
+    sig_items: list[tuple[str, int, int]] = []
+    for p in sorted(resolved_dir.glob("*.png")):
+        if p.stem.startswith("btn_"):
+            continue
+        try:
+            st = p.stat()
+            sig_items.append((p.stem, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    return tuple(sig_items)
+
+
 def _get_scaled_hybrid_templates(
     templates_dir: Path,
     scales_to_try: list[float],
@@ -653,16 +807,7 @@ def _get_scaled_hybrid_templates(
     if not templates_dir.exists():
         return []
     resolved = templates_dir.resolve()
-    sig_items: list[tuple[str, int, int]] = []
-    for p in sorted(resolved.glob("*.png")):
-        if p.stem.startswith("btn_"):
-            continue
-        try:
-            st = p.stat()
-            sig_items.append((p.stem, st.st_mtime_ns, st.st_size))
-        except OSError:
-            continue
-    sig = tuple(sig_items)
+    sig = _template_files_signature(resolved)
     if not sig:
         return []
     scale_key = tuple(round(s, 3) for s in scales_to_try)
@@ -949,6 +1094,8 @@ def recognize_hand_hybrid(
     - 平坦なダミー画像や隣の牌への横ズレ誤反応を防ぐ
     - 赤5と通常5の判定が近いときは色差で見分ける
     """
+    global _tile_memo, _tile_memo_key
+    t_start = time.perf_counter()
     ai_reading = recognize_hand_ai(
         captured,
         model_path,
@@ -956,6 +1103,9 @@ def recognize_hand_hybrid(
         search_region=search_region,
         use_band_hint=use_band_hint,
     )
+    t_ai_done = time.perf_counter()
+    last_timing.clear()
+    last_timing["ai"] = t_ai_done - t_start
     if not ai_reading.tiles:
         return ai_reading
 
@@ -977,6 +1127,39 @@ def recognize_hand_hybrid(
     base_x, base_y = captured.offset_x, captured.offset_y
 
     row_mw = float(np.median([t.width for t in ai_reading.tiles]))
+
+    # 登録画像・画面の大きさ・読み取り方が変わったら、前回の照合結果は使わない
+    resolved_dir = templates_dir.resolve()
+    memo_key = (
+        str(resolved_dir),
+        _template_files_signature(resolved_dir),
+        tuple(round(sc, 3) for sc in scales_to_try),
+        image.shape,
+        round(float(template_threshold), 4),
+        _cache_generation,
+    )
+    with _tile_memo_lock:
+        old_memo = list(_tile_memo) if _tile_memo_key == memo_key else []
+    reused = [0]
+
+    def _refine_with_memo(tile: DetectedTile) -> tuple[DetectedTile, Optional[_TileMemo]]:
+        """前回と同じ場所に同じ見た目の牌があれば、照合し直さずに前回の結果を使う。"""
+        sig = _tile_signature(image, tile.x - base_x, tile.y - base_y, tile.width, tile.height)
+        if sig is not None:
+            m = _find_tile_memo(old_memo, tile.x, tile.y, tile.width, tile.height, sig)
+            if m is not None:
+                reused[0] += 1
+                new_m = _TileMemo(tile.x, tile.y, tile.width, tile.height, m.signature, m.accepted, m.code, m.score)
+                if m.accepted:
+                    return DetectedTile(m.code, tile.x, tile.y, tile.width, tile.height, m.score), new_m
+                return tile, new_m
+        result = _refine_one(tile)
+        if sig is None:
+            return result, None
+        accepted = result is not tile
+        return result, _TileMemo(
+            tile.x, tile.y, tile.width, tile.height, sig, accepted, result.code, float(result.score)
+        )
 
     def _refine_one(tile: DetectedTile) -> DetectedTile:
         lx = tile.x - base_x
@@ -1085,7 +1268,12 @@ def recognize_hand_hybrid(
             )
         return tile
 
-    refined_tiles = list(_hybrid_pool.map(_refine_one, ai_reading.tiles))
+    pairs = list(_hybrid_pool.map(_refine_with_memo, ai_reading.tiles))
+    refined_tiles = [tile for tile, _m in pairs]
+    with _tile_memo_lock:
+        _tile_memo = [m for _t, m in pairs if m is not None]
+        _tile_memo_key = memo_key
+    last_timing["reused"] = float(reused[0])
     refined_tiles = _recover_missing_tiles_hybrid(
         image=image,
         scaled_dicts=scaled_dicts,
@@ -1129,6 +1317,16 @@ def recognize_hand_hybrid(
                 )
                 if len(refined_tiles) < len(tpl_reading.tiles) <= 14:
                     return tpl_reading
+
+    # AIが手牌の端を読み落としていても、登録画像で補った手牌の列で次の読み取りの帯を決める
+    if (
+        search_region is None
+        and len(refined_tiles) >= 10
+        and ai_reading.side_tiles == 0
+        and len(refined_tiles) in _VALID_HAND_COUNTS
+        and not _has_internal_gap(refined_tiles)
+    ):
+        _remember_hand_band(refined_tiles, base_x, base_y, img_w, img_h)
 
     return HandReading(
         tiles=refined_tiles,

@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace as dc_replace
 from pathlib import Path
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 from typing import Optional
@@ -14,6 +15,7 @@ import numpy as np
 from modules.ai_recognizer import (
     DEFAULT_MODEL_NAME,
     clear_ai_band_hint,
+    last_timing as ai_last_timing,
     clear_ai_caches,
     recognize_hand_ai,
     recognize_hand_hybrid,
@@ -85,7 +87,7 @@ else:
 
 TEMPLATES_DIR = BASE_DIR / "data" / "templates"
 SCAN_REGION_PATH = BASE_DIR / "data" / "scan_region.json"
-APP_VERSION = "v11"
+APP_VERSION = "v12"
 ICON_FILENAME = "app_icon.ico"
 
 
@@ -234,6 +236,9 @@ class MahjongAssistApp:
         self.region_window: Optional[RegionSelectorWindow] = None
         self.slots: list[HandSlot] = []
         self._reading_notes: list[str] = []
+        self._scan_started_at: Optional[float] = None
+        self._capture_done_at: Optional[float] = None
+        self._last_calc_sec = 0.0
         self._register_was_shown = False
         self._region_was_shown = False
         self._tile_choices = [EXCLUDE_LABEL] + [tile.label for tile in ALL_TILES]
@@ -988,6 +993,7 @@ class MahjongAssistApp:
                 return
 
         # 画面に変化があったときだけ、重ね表示を一瞬消してクリーンに撮り直して読み取る
+        self._scan_started_at = time.perf_counter()
         had_overlay = (
             self._last_overlay_rect is not None
             or self.call_overlay.is_visible()
@@ -999,6 +1005,7 @@ class MahjongAssistApp:
             self.call_banner.hide()
             self.root.after(60, self._run_auto_capture_and_read)
         else:
+            self._capture_done_at = time.perf_counter()
             self._start_background_reading(peek)
 
     def _run_auto_capture_and_read(self) -> None:
@@ -1009,6 +1016,7 @@ class MahjongAssistApp:
         except Exception:
             self._schedule_auto_scan()
             return
+        self._capture_done_at = time.perf_counter()
         self._start_background_reading(captured)
 
     def _check_ready_for_scan(self, show_dialog: bool) -> bool:
@@ -1089,6 +1097,7 @@ class MahjongAssistApp:
             return
 
         # 自分の画面・サブ画面・前の赤い枠が写り込まないように一時的に隠す
+        self._scan_started_at = time.perf_counter()
         self.scan_btn.config(state="disabled")
         self._hide_overlay()
         self._register_was_shown = self._sub_window_shown(self.register_window)
@@ -1112,6 +1121,7 @@ class MahjongAssistApp:
         captured = None
         try:
             captured = capture_primary_screen()
+            self._capture_done_at = time.perf_counter()
         except Exception as exc:
             error_text = f"画面の取り込みに失敗しました：{exc}"
         finally:
@@ -1171,6 +1181,7 @@ class MahjongAssistApp:
         }
 
         def work() -> None:
+            result_box["t_read_start"] = time.perf_counter()
             try:
                 if mode == MODE_HYBRID:
                     if model_path is None:
@@ -1198,10 +1209,14 @@ class MahjongAssistApp:
                         search_region=region,
                         use_band_hint=True,
                     )
+                result_box["t_read_end"] = time.perf_counter()
+                if mode == MODE_HYBRID:
+                    result_box["ai_sec"] = float(ai_last_timing.get("ai", 0.0))
                 if has_registered_call_buttons(templates_dir):
                     result_box["buttons"] = detect_call_buttons(captured, templates_dir)
                 else:
                     result_box["buttons"] = CallButtonsDetected()
+                result_box["t_buttons_end"] = time.perf_counter()
             except Exception as exc:
                 result_box["error"] = exc
 
@@ -1234,15 +1249,58 @@ class MahjongAssistApp:
             if isinstance(reading, HandReading):
                 scan_mode = result_box.get("mode")
                 scan_templates_dir = result_box.get("templates_dir")
+                t_show_start = time.perf_counter()
+                self._last_calc_sec = 0.0
                 self._show_reading(
                     reading,
                     buttons=buttons,
                     scan_mode=scan_mode if isinstance(scan_mode, str) else None,
                     scan_templates_dir=scan_templates_dir if isinstance(scan_templates_dir, Path) else None,
                 )
+                try:
+                    self.root.update_idletasks()
+                except tk.TclError:
+                    pass
+                if reading.tiles:
+                    self._append_timing_line(result_box, t_show_start, time.perf_counter())
 
         if self.auto_scan_var.get():
             self._schedule_auto_scan(self._next_auto_interval_ms())
+
+    def _append_timing_line(self, result_box: dict[str, object], t_show_start: float, t_end: float) -> None:
+        """読み取りから表示までにかかった時間と、その内訳を補足の最後に1行で出す。"""
+
+        def num(key: str) -> Optional[float]:
+            v = result_box.get(key)
+            return float(v) if isinstance(v, (int, float)) else None
+
+        read_start, read_end, btn_end = num("t_read_start"), num("t_read_end"), num("t_buttons_end")
+        started = self._scan_started_at
+        captured_at = self._capture_done_at
+        if read_start is None or read_end is None or btn_end is None:
+            return
+        parts: list[str] = []
+        if started is not None and captured_at is not None and captured_at - started >= 0.005:
+            parts.append(f"隠して撮る {captured_at - started:.2f}")
+        read_sec = read_end - read_start
+        mode = result_box.get("mode")
+        if mode == MODE_HYBRID:
+            ai_sec = min(read_sec, num("ai_sec") or 0.0)
+            parts.append(f"AI {ai_sec:.2f}")
+            parts.append(f"登録画像 {read_sec - ai_sec:.2f}")
+        elif mode == MODE_AI:
+            parts.append(f"AI {read_sec:.2f}")
+        else:
+            parts.append(f"登録画像 {read_sec:.2f}")
+        if btn_end - read_end >= 0.005:
+            parts.append(f"ボタン {btn_end - read_end:.2f}")
+        calc = min(self._last_calc_sec, t_end - t_show_start)
+        parts.append(f"計算 {calc:.2f}")
+        parts.append(f"表示 {max(0.0, t_end - t_show_start - calc) + max(0.0, t_show_start - btn_end):.2f}")
+        begin = started if (started is not None and captured_at is not None and captured_at >= started) else read_start
+        line = f"※読み取りから表示まで {t_end - begin:.2f}秒（{'・'.join(parts)}）"
+        current = self.detail_text.get()
+        self.detail_text.set(f"{current}\n{line}" if current else line)
 
     def _refresh_register_window_if_open(self) -> None:
         if self.register_window is not None:
@@ -1450,9 +1508,11 @@ class MahjongAssistApp:
             active_rects.append(slot.rect)
 
         target_yaku = self._current_target_yaku()
+        t_calc = time.perf_counter()
         if len(active_codes) in CALL_HAND_COUNTS:
             if self.call_assist_var.get():
                 call_analysis = analyze_calls(active_codes, target_yaku=target_yaku)
+                self._last_calc_sec = time.perf_counter() - t_calc
                 self._show_call_analysis(
                     call_analysis,
                     active_codes,
@@ -1462,6 +1522,7 @@ class MahjongAssistApp:
             else:
                 # 鳴きの補助OFFでも、テンパイ中は待ち牌とロンの案内だけは出す
                 call_analysis = analyze_calls(active_codes, target_yaku=target_yaku)
+                self._last_calc_sec = time.perf_counter() - t_calc
                 if call_analysis.error_message is None and call_analysis.current_shanten <= 0:
                     self._show_call_analysis(
                         dc_replace(call_analysis, pon_options=[], chi_options=[]),
@@ -1478,6 +1539,7 @@ class MahjongAssistApp:
         self._last_call_rects = []
         self._last_call_buttons = CallButtonsDetected()
         analysis = calculate_best_discard(active_codes, target_yaku=target_yaku)
+        self._last_calc_sec = time.perf_counter() - t_calc
         self._show_analysis(analysis, active_rects, active_codes=active_codes, buttons=buttons)
 
     def _pick_banner_anchor(

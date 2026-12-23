@@ -129,7 +129,7 @@ def check_ai():
     img, boxes = synth.screen(hand, seed=3)
     base_ptr = img.__array_interface__["data"][0]
 
-    def fake_detect(_s, _n, _i, crop, _c):
+    def fake_detect(_s, _n, _i, crop, _c, scale_override=None):
         off = crop.__array_interface__["data"][0] - base_ptr
         oy, ox = divmod(off // 3, img.shape[1])
         h, w = crop.shape[:2]
